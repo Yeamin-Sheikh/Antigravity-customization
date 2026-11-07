@@ -712,19 +712,8 @@
       if (!str) return false;
       const s = String(str).toLowerCase();
       return (
-        s.indexOf('claude') !== -1 ||
-        s.indexOf('other model') !== -1 ||
-        s.indexOf('other-model') !== -1 ||
-        s.indexOf('anthropic') !== -1 ||
-        s.indexOf('gpt') !== -1 ||
-        s.indexOf('openai') !== -1 ||
-        s.indexOf('sonnet') !== -1 ||
-        s.indexOf('opus') !== -1 ||
-        s.indexOf('haiku') !== -1 ||
-        s.indexOf('oss') !== -1 ||
-        s.indexOf('llama') !== -1 ||
-        s.indexOf('mistral') !== -1 ||
-        s.indexOf('deepseek') !== -1
+        /\b(claude|anthropic|gpt|openai|sonnet|opus|haiku|oss|llama|mistral|deepseek)\b/.test(s) ||
+        /other\s*-?\s*models?/.test(s)
       );
     }
 
@@ -841,7 +830,9 @@
 
             const isWeeklyBucket =
               isExplicitWeekly ||
-              (!isExplicitFiveHour && Boolean(rDate && rDate.getTime() - Date.now() > 6 * 3600 * 1000));
+              (!isExplicitFiveHour &&
+                (Boolean(rDate && rDate.getTime() - Date.now() > 6 * 3600 * 1000) ||
+                  (isExplicitGemini && validBuckets.length === 2 && j === 1)));
 
             const matchesPreferredTier =
               isExplicitGemini &&
@@ -859,6 +850,7 @@
               fraction: frac,
               resetDate: rDate,
               isWeekly: isWeeklyBucket,
+              isExplicitGemini,
               subtext: formatResetCountdown(rDate, true) || b.description || ''
             });
 
@@ -960,6 +952,10 @@
         }
       }
 
+      const filteredRows = rows.some((r) => r.isExplicitGemini)
+        ? rows.filter((r) => r.isExplicitGemini || (r.isWeekly && !fallbackWeeklyIsExplicit && weeklyFraction !== null))
+        : rows;
+
       return {
         selectedModelLabel: selectedIsGemini ? selectedModel.label : primaryLabel,
         primaryFraction,
@@ -968,7 +964,7 @@
         weeklyFraction,
         weeklyResetDate,
         weeklyLabel,
-        rows,
+        rows: filteredRows,
         contextPct
       };
     }
