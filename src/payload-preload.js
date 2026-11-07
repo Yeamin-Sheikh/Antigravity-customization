@@ -198,25 +198,97 @@
   }
 
   /**
-   * Listens for `agy-open-folder-request` custom events dispatched by the Main-World Bridge
-   * when the user clicks `View in File Explorer` inside a conversation's 3-dot menu, and
-   * invokes the main-process `agy-sidebar-toggle:open-folder` handler.
+   * Listens for `View in File Explorer` activation across Electron's `contextIsolation: true`
+   * boundary (via DOM attributes, `postMessage`, and direct capture-phase DOM click events)
+   * and invokes the main-process `agy-sidebar-toggle:open-folder` handler (with a fallback
+   * to Antigravity's built-in `shell:reveal-in-file-picker` IPC handler).
    */
   function registerOpenFolderBridgeListener() {
-    g.addEventListener(OPEN_FOLDER_EVENT, (event) => {
-      const detail = event && event.detail ? event.detail : null;
-      if (!detail || !detail.folderPath || !ipcRenderer) {
+    let lastOpenTs = 0;
+    let lastOpenPath = '';
+
+    function triggerOpenFolderIpc(folderPath, cascadeId) {
+      if (!folderPath || typeof folderPath !== 'string' || !ipcRenderer) {
         return;
       }
+      const now = Date.now();
+      if (folderPath === lastOpenPath && now - lastOpenTs < 400) {
+        return;
+      }
+      lastOpenTs = now;
+      lastOpenPath = folderPath;
+
+      const fallbackReveal = () => {
+        try {
+          const normalized = folderPath.replace(/\\/g, '/').replace(/^\/+/, '');
+          const fileUrl = /^[a-zA-Z]:/.test(normalized)
+            ? 'file:///' + encodeURI(normalized)
+            : 'file:///' + encodeURI(normalized);
+          void ipcRenderer.invoke('shell:reveal-in-file-picker', fileUrl).catch(() => undefined);
+        } catch {}
+      };
+
       try {
         void ipcRenderer
           .invoke('agy-sidebar-toggle:open-folder', {
-            folderPath: detail.folderPath,
-            cascadeId: detail.cascadeId || null
+            folderPath,
+            cascadeId: cascadeId || null
           })
-          .catch(() => undefined);
-      } catch {}
+          .then((res) => {
+            if (!res || !res.ok) {
+              fallbackReveal();
+            }
+          })
+          .catch(() => {
+            fallbackReveal();
+          });
+      } catch {
+        fallbackReveal();
+      }
+    }
+
+    g.addEventListener(OPEN_FOLDER_EVENT, (event) => {
+      let folderPath = event && event.detail && event.detail.folderPath ? event.detail.folderPath : null;
+      let cascadeId = event && event.detail && event.detail.cascadeId ? event.detail.cascadeId : null;
+      if (!folderPath && g.document && g.document.documentElement) {
+        try {
+          const raw = g.document.documentElement.getAttribute('data-agy-open-folder-payload');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            folderPath = parsed && parsed.folderPath ? parsed.folderPath : null;
+            cascadeId = parsed && parsed.cascadeId ? parsed.cascadeId : null;
+          }
+        } catch {}
+      }
+      if (folderPath) {
+        triggerOpenFolderIpc(folderPath, cascadeId);
+      }
     });
+
+    g.addEventListener('message', (event) => {
+      const data = event && event.data;
+      if (data && data.type === OPEN_FOLDER_EVENT && data.folderPath) {
+        triggerOpenFolderIpc(data.folderPath, data.cascadeId || null);
+      }
+    });
+
+    g.addEventListener(
+      'click',
+      (event) => {
+        const item =
+          event.target && typeof event.target.closest === 'function'
+            ? event.target.closest('[data-testid="conversation-open-folder-menu-item"]')
+            : null;
+        if (item) {
+          const folderPath = item.getAttribute('data-folder-path');
+          const cascadeId = item.getAttribute('data-cascade-id');
+          if (folderPath) {
+            triggerOpenFolderIpc(folderPath, cascadeId);
+          }
+        }
+      },
+      true
+    );
   }
 
   /**
@@ -276,6 +348,7 @@
       let fiber = getReactFiber(el);
       let cascadeId = null;
       let modelContext = null;
+      let menuContext = null;
 
       while (fiber) {
         const props = fiber.memoizedProps;
@@ -300,6 +373,9 @@
           if (!modelContext && props.value && typeof props.value === 'object' && ('selectedModel' in props.value || 'modelOptions' in props.value)) {
             modelContext = props.value;
           }
+          if (!menuContext && props.value && typeof props.value === 'object' && typeof props.value.setIsOpen === 'function') {
+            menuContext = props.value;
+          }
         }
         fiber = fiber.return;
       }
@@ -308,7 +384,8 @@
         cascadeId,
         store: cachedReduxStore,
         services: cachedServices,
-        modelContext
+        modelContext,
+        menuContext
       };
     }
 
@@ -568,28 +645,81 @@
         btn.type = 'button';
       } else {
         btn.setAttribute('role', 'menuitem');
-        btn.tabIndex = 0;
+        btn.tabIndex = -1;
       }
       btn.setAttribute('data-testid', OPEN_FOLDER_TEST_ID);
+      btn.setAttribute('data-folder-path', folderPath);
+      btn.setAttribute('data-cascade-id', cascadeId || '');
       btn.title = folderPath;
-      btn.className = (nonDestructiveSample.className || '')
+      const baseClasses = (nonDestructiveSample.className || '')
         .replace(/\btext-destructive\b/g, '')
         .replace(/\bfocus:text-destructive\b/g, '')
         .trim();
+      btn.className =
+        baseClasses +
+        ' hover:bg-secondary hover:text-foreground focus:bg-secondary focus:text-foreground data-[highlighted]:bg-secondary data-[highlighted]:text-foreground';
 
       btn.innerHTML =
-        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" class="text-secondary-foreground shrink-0"><path d="' +
+        '<span data-icon="" class="flex shrink-0 items-center justify-center"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" class="text-secondary-foreground shrink-0"><path d="' +
         FOLDER_OPEN_ICON_PATH +
-        '"></path></svg><span class="truncate">View in File Explorer</span>';
+        '"></path></svg></span><span class="truncate">View in File Explorer</span>';
 
-      btn.addEventListener('click', (e) => {
+      const highlightMenuItem = () => {
+        const siblings = menuContainer.querySelectorAll('[data-highlighted]');
+        for (let i = 0; i < siblings.length; i++) {
+          if (siblings[i] !== btn) {
+            siblings[i].removeAttribute('data-highlighted');
+          }
+        }
+        btn.setAttribute('data-highlighted', '');
+        if (document.activeElement !== btn) {
+          try {
+            btn.focus({ preventScroll: true });
+          } catch {}
+        }
+      };
+
+      const unhighlightMenuItem = () => {
+        btn.removeAttribute('data-highlighted');
+        if (document.activeElement === btn) {
+          try {
+            btn.blur();
+          } catch {}
+        }
+      };
+
+      btn.addEventListener('pointerenter', highlightMenuItem);
+      btn.addEventListener('mouseenter', highlightMenuItem);
+      btn.addEventListener('mousemove', highlightMenuItem);
+      btn.addEventListener('pointerleave', unhighlightMenuItem);
+      btn.addEventListener('mouseleave', unhighlightMenuItem);
+
+      menuContainer.addEventListener('pointermove', (e) => {
+        if (e.target && !btn.contains(e.target)) {
+          unhighlightMenuItem();
+        }
+      });
+
+      const activateOpenFolder = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        window.dispatchEvent(
-          new CustomEvent(OPEN_FOLDER_EVENT, {
-            detail: { folderPath, cascadeId }
-          })
-        );
+        try {
+          if (document.documentElement) {
+            document.documentElement.setAttribute(
+              'data-agy-open-folder-payload',
+              JSON.stringify({ folderPath, cascadeId })
+            );
+          }
+        } catch {}
+        window.dispatchEvent(new Event(OPEN_FOLDER_EVENT));
+        try {
+          window.postMessage({ type: OPEN_FOLDER_EVENT, folderPath, cascadeId }, '*');
+        } catch {}
+        if (info.menuContext && typeof info.menuContext.setIsOpen === 'function') {
+          try {
+            info.menuContext.setIsOpen(false);
+          } catch {}
+        }
         document.dispatchEvent(
           new KeyboardEvent('keydown', {
             key: 'Escape',
@@ -598,6 +728,13 @@
             cancelable: true
           })
         );
+      };
+
+      btn.addEventListener('click', activateOpenFolder);
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          activateOpenFolder(e);
+        }
       });
 
       if (anchorItem.getAttribute('data-testid') === 'conversation-rename-menu-item') {
