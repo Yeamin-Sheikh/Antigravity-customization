@@ -321,9 +321,12 @@
       }
       const probeSelectors = [
         '[data-testid="model-selector-trigger"]',
+        '[data-testid="pane-titlebar-toolbar"]',
+        '[data-testid="agent-input-box"]',
         '[data-testid="sidebar-search-button"]',
         '[data-testid="conversation-kebab"]',
-        '[data-testid="title-menu-bar"]'
+        '[data-testid="title-menu-bar"]',
+        '.agy-shell'
       ];
       for (let i = 0; i < probeSelectors.length; i++) {
         const el = document.querySelector(probeSelectors[i]);
@@ -718,6 +721,12 @@
       let primaryFraction = null;
       let primaryResetDate = null;
       let primaryLabel = selectedModel && selectedModel.label ? selectedModel.label : 'Model Quota';
+      let weeklyFraction = null;
+      let weeklyResetDate = null;
+      let weeklyLabel = 'Weekly limit';
+      let fallbackWeeklyFraction = null;
+      let fallbackWeeklyResetDate = null;
+      let fallbackWeeklyLabel = 'Weekly limit';
 
       if (selectedModel && selectedModel.quotaInfo && typeof selectedModel.quotaInfo.remainingFraction === 'number') {
         primaryFraction = selectedModel.quotaInfo.remainingFraction;
@@ -728,6 +737,12 @@
         for (let i = 0; i < quotaGroupsCache.length; i++) {
           const grp = quotaGroupsCache[i];
           const buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
+          const matchesSelectedModel =
+            !selectedModel ||
+            !grp.displayName ||
+            selectedModel.label.toLowerCase().indexOf(grp.displayName.toLowerCase()) !== -1 ||
+            grp.displayName.toLowerCase().indexOf(selectedModel.label.toLowerCase()) !== -1;
+
           for (let j = 0; j < buckets.length; j++) {
             const b = buckets[j];
             if (b && b.disabled) continue;
@@ -738,6 +753,22 @@
                   ? b.remainingFraction
                   : null;
             const rDate = parseResetDate(b.resetTime);
+            const winStr = String((b && b.window) || '').trim().toLowerCase();
+            const metaStr = String(
+              ((b && b.displayName) || '') +
+                ' ' +
+                ((b && b.bucketId) || '') +
+                ' ' +
+                ((b && b.description) || '')
+            ).toLowerCase();
+            const isWeeklyBucket =
+              winStr === 'weekly' ||
+              winStr === '7d' ||
+              winStr === '1w' ||
+              winStr === '168h' ||
+              metaStr.indexOf('week') !== -1 ||
+              (rDate && rDate.getTime() - Date.now() > 24 * 3600 * 1000 && buckets.length > 1 && j > 0);
+
             const title = grp.displayName
               ? buckets.length > 1
                 ? grp.displayName + ' (' + formatBucketWindow(b) + ')'
@@ -747,23 +778,36 @@
               title,
               fraction: frac,
               resetDate: rDate,
+              isWeekly: isWeeklyBucket,
               subtext: formatResetCountdown(rDate, true) || b.description || ''
             });
 
-            if (
-              primaryFraction === null &&
-              frac !== null &&
-              (!selectedModel ||
-                !grp.displayName ||
-                selectedModel.label.toLowerCase().indexOf(grp.displayName.toLowerCase()) !== -1 ||
-                grp.displayName.toLowerCase().indexOf(selectedModel.label.toLowerCase()) !== -1)
-            ) {
-              primaryFraction = frac;
-              primaryResetDate = rDate;
-              primaryLabel = title;
+            if (frac !== null) {
+              if (isWeeklyBucket) {
+                if (matchesSelectedModel && weeklyFraction === null) {
+                  weeklyFraction = frac;
+                  weeklyResetDate = rDate;
+                  weeklyLabel = title;
+                }
+                if (fallbackWeeklyFraction === null || frac < fallbackWeeklyFraction) {
+                  fallbackWeeklyFraction = frac;
+                  fallbackWeeklyResetDate = rDate;
+                  fallbackWeeklyLabel = title;
+                }
+              } else if (primaryFraction === null && matchesSelectedModel) {
+                primaryFraction = frac;
+                primaryResetDate = rDate;
+                primaryLabel = title;
+              }
             }
           }
         }
+      }
+
+      if (weeklyFraction === null && fallbackWeeklyFraction !== null) {
+        weeklyFraction = fallbackWeeklyFraction;
+        weeklyResetDate = fallbackWeeklyResetDate;
+        weeklyLabel = fallbackWeeklyLabel;
       }
 
       if (rows.length === 0 && modelOptions.length > 0) {
@@ -778,6 +822,7 @@
               title: m.label,
               fraction: m.quotaInfo.remainingFraction,
               resetDate: rDate,
+              isWeekly: false,
               subtext: formatResetCountdown(rDate, true)
             });
           }
@@ -788,6 +833,7 @@
         let lowestRow = rows[0];
         for (let i = 1; i < rows.length; i++) {
           if (
+            !rows[i].isWeekly &&
             typeof rows[i].fraction === 'number' &&
             (typeof lowestRow.fraction !== 'number' || rows[i].fraction < lowestRow.fraction)
           ) {
@@ -814,6 +860,9 @@
         primaryFraction,
         primaryResetDate,
         primaryLabel,
+        weeklyFraction,
+        weeklyResetDate,
+        weeklyLabel,
         rows,
         contextPct
       };
@@ -981,7 +1030,8 @@
     }
 
     /**
-     * Updates the text and progress ring inside all mounted `[data-testid="header-usage-limit-pill"]` buttons.
+     * Updates the text and progress rings inside all mounted `[data-testid="header-usage-limit-pill"]` buttons,
+     * showing both the primary (5-hour) window and the weekly window side-by-side.
      */
     function updateUsageLimitPillUI() {
       const pills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
@@ -991,8 +1041,20 @@
       const frac = typeof summary.primaryFraction === 'number' ? summary.primaryFraction : 1;
       const pct = Math.round(frac * 100);
       const resetShort = formatResetCountdown(summary.primaryResetDate, false);
-      const labelText = resetShort ? pct + '% \u00b7 ' + resetShort : pct + '% left';
-      const stateSignature = labelText + '|' + (summary.selectedModelLabel || '');
+      const primaryText = resetShort ? pct + '% \u00b7 ' + resetShort : pct + '% left';
+
+      const hasWeekly = typeof summary.weeklyFraction === 'number';
+      const weeklyFrac = hasWeekly ? summary.weeklyFraction : 1;
+      const weeklyPct = Math.round(weeklyFrac * 100);
+      const weeklyResetShort = formatResetCountdown(summary.weeklyResetDate, false);
+      const weeklyText = hasWeekly
+        ? weeklyResetShort
+          ? weeklyPct + '% \u00b7 ' + weeklyResetShort
+          : weeklyPct + '% \u00b7 Wk'
+        : '';
+
+      const stateSignature =
+        primaryText + '|' + weeklyText + '|' + (summary.selectedModelLabel || '');
 
       for (let i = 0; i < pills.length; i++) {
         const pill = pills[i];
@@ -1002,10 +1064,32 @@
         pill.setAttribute('data-usage-sig', stateSignature);
         pill.setAttribute(
           'aria-label',
-          'Usage limit: ' + labelText + (summary.selectedModelLabel ? ' (' + summary.selectedModelLabel + ')' : '')
+          'Usage limit: ' +
+            primaryText +
+            (weeklyText ? ' | Weekly: ' + weeklyText : '') +
+            (summary.selectedModelLabel ? ' (' + summary.selectedModelLabel + ')' : '')
         );
-        pill.innerHTML =
-          buildQuotaRingSvg(frac, 14) + '<span class="tabular-nums leading-none">' + labelText + '</span>';
+
+        let inner =
+          '<span class="inline-flex items-center gap-1.5">' +
+          buildQuotaRingSvg(frac, 14) +
+          '<span class="tabular-nums leading-none">' +
+          primaryText +
+          '</span>' +
+          '</span>';
+
+        if (hasWeekly) {
+          inner +=
+            '<span aria-hidden="true" class="h-3.5 w-px bg-border mx-0.5 shrink-0"></span>' +
+            '<span class="inline-flex items-center gap-1.5">' +
+            buildQuotaRingSvg(weeklyFrac, 14) +
+            '<span class="tabular-nums leading-none">' +
+            weeklyText +
+            '</span>' +
+            '</span>';
+        }
+
+        pill.innerHTML = inner;
       }
     }
 
@@ -1074,6 +1158,9 @@
             allPills[i].remove();
           }
         }
+        if (!quotaGroupsCache && !quotaFetchInFlight) {
+          fetchQuotaGroups(false);
+        }
         updateUsageLimitPillUI();
         return;
       }
@@ -1085,6 +1172,9 @@
         if (!pill) {
           pill = createUsageLimitPill();
           rightCluster.insertBefore(pill, rightCluster.firstChild);
+        }
+        if (!quotaGroupsCache && !quotaFetchInFlight) {
+          fetchQuotaGroups(false);
         }
         updateUsageLimitPillUI();
       }
@@ -1471,6 +1561,9 @@
          because VHc (the inner tab content wrapper) also has data-side-panel-focus-scope="true". */
       html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.right-0.top-0.z-50 > div {
         padding-right: max(138px, calc(100vw - env(titlebar-area-width, 100vw))) !important;
+      }
+      html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"] {
+        padding-right: max(8px, calc(var(--right-cluster-width, 146px) - 4px - var(--aux-pane-width, 0px))) !important;
       }
       html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] {
         padding-right: calc(var(--right-cluster-width, 218px) + 4px) !important;

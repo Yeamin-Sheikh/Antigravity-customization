@@ -189,7 +189,7 @@ function stripExistingMarkerBlock(sourceText, marker) {
  * Rebuilds the ASAR archive buffer with modified `dist/preload.js` and `dist/main.js` contents,
  * recalculating every packed file's offset, byte size, and 4 MB block SHA-256 integrity hashes.
  */
-function repackAsar(originalBytes, { preloadAppendix, mainAppendix, marker }) {
+function repackAsar(originalBytes, { preloadAppendix, mainAppendix, marker, targetPreloadSize }) {
   const { header, dataStart } = parseAsar(originalBytes);
   const chunks = [];
   let runningOffset = 0;
@@ -211,7 +211,18 @@ function repackAsar(originalBytes, { preloadAppendix, mainAppendix, marker }) {
 
       if (relPath === 'dist/preload.js') {
         const cleanPreload = stripExistingMarkerBlock(content.toString('utf8'), marker);
-        content = Buffer.from(`${cleanPreload}\n\n${marker}\n${preloadAppendix}\n`, 'utf8');
+        let fullPreloadStr = `${cleanPreload}\n\n${marker}\n${preloadAppendix}\n`;
+        if (typeof targetPreloadSize === 'number' && targetPreloadSize > 0) {
+          if (Buffer.byteLength(fullPreloadStr, 'utf8') > targetPreloadSize) {
+            const compactedAppendix = preloadAppendix.replace(/\n[ ]{2,}/g, '\n ');
+            fullPreloadStr = `${cleanPreload}\n\n${marker}\n${compactedAppendix}\n`;
+          }
+          const curByteLen = Buffer.byteLength(fullPreloadStr, 'utf8');
+          if (curByteLen < targetPreloadSize) {
+            fullPreloadStr += ' '.repeat(targetPreloadSize - curByteLen);
+          }
+        }
+        content = Buffer.from(fullPreloadStr, 'utf8');
       } else if (relPath === 'dist/main.js') {
         const cleanMain = stripExistingMarkerBlock(content.toString('utf8'), marker);
         content = Buffer.from(`${cleanMain}\n\n${marker}\n${mainAppendix}\n`, 'utf8');

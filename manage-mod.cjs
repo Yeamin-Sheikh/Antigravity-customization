@@ -19,6 +19,8 @@ const {
   sha256,
   resolveArchivePath,
   checkAsarIntegrityFuse,
+  parseAsar,
+  collectFileEntries,
   readPackedFile,
   verifyCommonJsCompiles,
   stripExistingMarkerBlock,
@@ -205,6 +207,7 @@ function runInstall(paths, config) {
 
   // Determine the clean unpatched baseline buffer and ensure a verified backup is saved on disk.
   let baselineBytes = currentBytes;
+  let targetPreloadSize = 0;
   if (!currentInfo.alreadyInstalled) {
     if (fs.existsSync(paths.backup)) {
       // If Antigravity updated since the last backup, rotate the old backup so we never lose the new stock archive.
@@ -223,14 +226,23 @@ function runInstall(paths, config) {
       fs.writeFileSync(paths.backup, currentBytes, { flag: 'wx' });
       console.log(`Created clean backup: ${paths.backup}`);
     }
-  } else if (fs.existsSync(paths.backup)) {
-    baselineBytes = fs.readFileSync(paths.backup);
+  } else {
+    try {
+      const currentEntries = Object.fromEntries(collectFileEntries(parseAsar(currentBytes).header));
+      if (currentEntries['dist/preload.js']?.size) {
+        targetPreloadSize = currentEntries['dist/preload.js'].size;
+      }
+    } catch {}
+    if (fs.existsSync(paths.backup)) {
+      baselineBytes = fs.readFileSync(paths.backup);
+    }
   }
 
   const patchedBytes = repackAsar(baselineBytes, {
     preloadAppendix: preloadPayload,
     mainAppendix: mainPayload,
-    marker: config.marker
+    marker: config.marker,
+    targetPreloadSize
   });
 
   // Write via temporary file and atomic rename (with direct write fallback if Windows holds a rename handle).
