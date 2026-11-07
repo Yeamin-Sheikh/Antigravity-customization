@@ -1,0 +1,20 @@
+{
+  "modName": "antigravity-sidebar-toggle",
+  "version": "1.5.0",
+  "marker": "// BEGIN AGY SIDEBAR TOGGLE MOD",
+  "collapsedByDefault": true,
+  "shortcutKey": "m",
+  "changelogUrl": "https://antigravity.google/docs/changelog",
+  "preferencesFileName": "sidebar-toggle-config.json",
+  "storageKey": "agy.sidebarNavCollapsed.v1",
+  "selectors": {
+    "sidebarRoot": "[role=\"navigation\"][aria-label=\"Sidebar\"]",
+    "navItemsContainer": "[data-testid=\"sidebar-navigation-items\"]",
+    "titleMenuBar": "[data-testid=\"title-menu-bar\"]",
+    "settingsButton": "[data-testid=\"settings-button\"]",
+    "searchButton": "[data-testid=\"sidebar-search-button\"]",
+    "sidebarToggleButton": "[data-testid=\"sidebar-toggle\"]",
+    "newConversationButton": "[data-testid=\"new-conversation-button\"]",
+    "automationsButton": "[data-testid=\"automations-button\"]"
+  }
+}

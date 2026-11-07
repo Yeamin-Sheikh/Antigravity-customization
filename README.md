@@ -1,0 +1,146 @@
+# Antigravity customization
+
+![Version](https://img.shields.io/badge/version-1.5.0-blue)
+![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.0%2B-4f46e5)
+![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
+![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
+
+Zero-dependency Electron ASAR binary patcher and UI customization suite for Google Antigravity Desktop on Windows. It modifies `resources/app.asar` in place with full SHA-256 block-hash recalculation, syntax pre-validation, and one-command rollback.
+
+---
+
+## Key modifications
+
+| Feature | Target selector or IPC channel | Shortcut | Description |
+| :--- | :--- | :--- | :--- |
+| Unified top-bar and sidebar toggle | `[data-testid="sidebar-nav-collapse-toggle"]` | `Ctrl+Alt+M` | Adds a flush Google Material Symbols `MenuIcon` button next to the sidebar search button that collapses or restores both the 3-item sidebar navigation block (`New Conversation`, `Automations`, `Customizations`) and the 35px top menu bar (`Antigravity`, `Workspace`, `View`, `Window`) together. |
+| Top-header Settings button | `[data-testid="header-settings-button"]` | None | Places a native `SettingsIcon` button beside the hamburger toggle in the top-left header bar and hides the bottom Settings footer bar so the `Conversations` list extends to the bottom of the window. |
+| Side-panel layout fix | `[data-side-panel-focus-scope="true"] > div[data-active-tab-id]` | None | Scopes window-control right padding strictly to the outer side-panel tab header so inner tab content wrappers (`VHc`) never render a blank 222px right column. |
+| Working Reset Zoom | `window:reset-zoom` / `webFrame.setZoomLevel(0)` | `Ctrl+0` | Replaces Antigravity's upstream no-op `onClick: () => {}` handler on `View -> Reset Zoom` and binds `Ctrl+0` / `Ctrl+Numpad0` to restore 100% zoom immediately. |
+| Changelog menu item | `[data-testid="agy-menu-changelog-item"]` | None | Injects a flush `Changelog` button directly below `Version 2.29.0` inside the `Antigravity` top-bar dropdown menu that opens `https://antigravity.google/docs/changelog` via `shell:open-external`. |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI["manage-mod.cjs"] --> Codec["src/asar-codec.cjs"]
+    Codec --> Backup["app.asar.sidebar-toggle.backup"]
+    Codec --> Unpack["Unpack Chromium Pickle Header"]
+    Unpack --> MainPatch["Inject src/payload-main.js -> dist/main.js"]
+    Unpack --> PreloadPatch["Inject src/payload-preload.js -> dist/preload.js"]
+    MainPatch --> Hash["Recompute 4 MB Block & File SHA-256 Hashes"]
+    PreloadPatch --> Hash
+    Hash --> Repack["Write Patched resources/app.asar"]
+    MainPatch -. "IPC: agy-sidebar-toggle:*" .-> Config["%APPDATA%/Antigravity/sidebar-toggle-config.json"]
+    PreloadPatch -. "storage:update-items" .-> AppStorage["%APPDATA%/Antigravity/app_storage.json"]
+```
+
+---
+
+## Project structure
+
+| Path | Purpose |
+| :--- | :--- |
+| `manage-mod.cjs` | CLI entry point supporting `status`, `install`, `verify`, and `restore` operations with automatic path discovery and lock detection. |
+| `config.json` | Patch metadata, default collapse state, keyboard shortcut binding, and persistent config filename. |
+| `src/asar-codec.cjs` | Pure Node.js Chromium Pickle binary parser and writer that unpacks `app.asar`, validates injected JS syntax with `vm.Script`, updates file offsets, and recalculates SHA-256 integrity hashes. |
+| `src/payload-main.js` | Main-process Electron IPC module appended to `dist/main.js` that handles `agy-sidebar-toggle:get-config` and `agy-sidebar-toggle:save-config`. |
+| `src/payload-preload.js` | Preload DOM controller appended to `dist/preload.js` that injects layout CSS, mounts header buttons via `MutationObserver`, wires `Reset Zoom` and `Changelog`, and synchronizes state. |
+
+---
+
+## Installation and usage
+
+### Option 1. Install from a GitHub release archive
+
+Download `antigravity-customization-patch.zip` from the [Releases](https://github.com/Yeamin-Sheikh/Antigravity-customization/releases) page, extract it, and run:
+
+```powershell
+node manage-mod.cjs install
+```
+
+### Option 2. Clone and run from source
+
+```powershell
+git clone https://github.com/Yeamin-Sheikh/Antigravity-customization.git
+cd Antigravity-customization
+node manage-mod.cjs install
+```
+
+### CLI commands
+
+Check installation status, Antigravity bundle version, and Electron ASAR fuse state:
+
+```powershell
+node manage-mod.cjs status
+```
+
+Apply or update the patch (close Antigravity Desktop first if `app.asar` is locked by the running process):
+
+```powershell
+node manage-mod.cjs install
+```
+
+Verify ASAR header offsets, SHA-256 block hashes, and payload JavaScript syntax:
+
+```powershell
+node manage-mod.cjs verify
+```
+
+Restore the original unpatched `app.asar` from `resources/app.asar.sidebar-toggle.backup`:
+
+```powershell
+node manage-mod.cjs restore
+```
+
+---
+
+## Configuration reference
+
+Edit `config.json` before running `node manage-mod.cjs install` to customize default behavior:
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
+| `version` | `string` | `"1.5.0"` | Semantic version of the patch payload. |
+| `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
+| `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
+| `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
+| `marker` | `string` | `"AGY_SIDEBAR_NAV_TOGGLE_MOD"` | Delimiter comment used to make repeated `install` runs idempotent. |
+
+---
+
+## Technical internals
+
+### 1. Chromium Pickle ASAR repacking and SHA-256 integrity recalculation
+
+Electron stores `resources/app.asar` using an 8-byte outer size prefix (`[4, headerPickle.length]`), an inner 4-byte string-length prefix, a 4-byte aligned JSON directory tree, and concatenated file payloads. When `src/asar-codec.cjs` modifies `dist/main.js` and `dist/preload.js`, it recomputes:
+
+- The full-file SHA-256 digest (`integrity.hash`) for each modified entry.
+- Every 4 MB chunk digest inside `integrity.blocks`.
+- All byte `offset` and `size` fields across the entire ASAR directory tree.
+
+Before writing to disk, `src/asar-codec.cjs` compiles both patched files in memory using `new vm.Script()` so syntax errors can never corrupt `app.asar`.
+
+### 2. Window drag regions and native title-bar overlay clearance
+
+When the 35px `[data-testid="title-menu-bar"]` row is collapsed, the 40px workspace header row moves to `top: 0`, overlapping Windows' native `titleBarOverlay` caption buttons (`Minimize`, `Maximize`, `Close`). `src/payload-preload.js` applies `-webkit-app-region: drag` to the exposed header bar, keeps interactive buttons set to `-webkit-app-region: no-drag`, and dynamically reserves `padding-right: calc(100vw - var(--window-controls-left, calc(100vw - 138px)) + 8px)` on whichever panel sits at the top-right edge of the window.
+
+### 3. Reapplying after Antigravity updates
+
+When Antigravity Desktop installs an update, the installer replaces `resources/app.asar` with a fresh archive. Your saved state in `%APPDATA%\Antigravity\sidebar-toggle-config.json` and `localStorage` is preserved automatically. Run `node manage-mod.cjs install` once after updating to re-patch the new build.
+
+---
+
+## Release history
+
+| Version | Highlights |
+| :--- | :--- |
+| `1.5.0` | Added a flush `Changelog` item below `Version 2.29.0` in the `Antigravity` dropdown menu (`https://antigravity.google/docs/changelog`). |
+| `1.4.0` | Fixed Antigravity's broken `View -> Reset Zoom` menu item and bound `Ctrl+0` / `Ctrl+Numpad0` to `window:reset-zoom`. |
+| `1.3.1` | Fixed a side-panel layout bug where inner tab containers (`VHc`) received right padding meant only for the outer 40px tab bar (`jIc`). |
+| `1.3.0` | Added a top-header Settings icon button (`data-testid="header-settings-button"`) and hid the bottom sidebar Settings footer bar. |
+| `1.2.0` | Unified the sidebar navigation collapse toggle and the 35px top menu bar toggle into a single flush `MenuIcon` button (`Ctrl+Alt+M`). |
+| `1.0.0` | Initial release with ASAR codec, backup/restore pipeline, and persistent sidebar navigation collapse toggle. |
