@@ -25,6 +25,11 @@
  * 5. Mounts an always-visible `Usage Limit` pill (`[data-testid="header-usage-limit-pill"]`)
  *    directly to the left of the top-right 3-dot button and `Open IDE` toolbar, displaying live
  *    remaining quota percentage, reset countdown, and a detailed click/hover breakdown popover.
+ * 6. Mounts a one-click Voice Agent switch button (`[data-testid="agy-voice-switch-here-button"]`)
+ *    in the active conversation's composer bar (and `[data-testid="agy-voice-dock-switch-here"]`
+ *    on the floating voice dock) whenever a Voice Agent session is active in another conversation
+ *    thread, allowing the user to cancel the previous thread's voice session and start Voice Agent
+ *    mode in the current thread with a single click.
  */
 ;(() => {
   'use strict';
@@ -236,6 +241,9 @@
     const OPEN_FOLDER_TEST_ID = 'conversation-open-folder-menu-item';
     const USAGE_PILL_TEST_ID = 'header-usage-limit-pill';
     const USAGE_POPOVER_ID = 'agy-usage-limit-popover';
+    const VOICE_SWITCH_BTN_TEST_ID = 'agy-voice-switch-here-button';
+    const VOICE_DOCK_SWITCH_TEST_ID = 'agy-voice-dock-switch-here';
+    const HIDDEN_SEND_ATTR = 'data-agy-hidden-for-voice-switch';
     const FOLDER_OPEN_ICON_PATH =
       'M170-180q-29.15,0-49.58-20.42T100-250V-707.69q0-29.15 21.58-50.73T172.31-780H391.92l80,80H787.69q26.85,0 46.31,17.35T856.54-640H447.38l-80-80H172.31q-5.39,0-8.85,3.46T160-707.69v455.38q0,4.23 2.12,6.92t5.58,4.62L261-552.31H927.31L830.46-229.69q-6.85,22.54-25.65,36.11T763.08-180H170Zm60.54-60H770.77l75.46-252.31H306L230.54-240Zm0,0L306-492.31L230.54-240ZM160-640v-67.69q0-5.39 0-8.85t0-3.46v80Z';
 
@@ -1096,9 +1104,276 @@
       }
     });
 
+    /**
+     * Returns Antigravity's native `tuc` Voice Agent SVG (`18x18`, 3 audio bars + sparkle).
+     */
+    function buildVoiceAgentIconSvg() {
+      return (
+        '<svg width="18" height="18" viewBox="0 -960 960 960" fill="none" aria-hidden="true" class="w-[18px] h-[18px] pointer-events-none">' +
+        '<g transform="translate(34, -48)">' +
+        '<rect x="167.8" y="-575.2" width="82" height="350" rx="41" fill="currentColor"></rect>' +
+        '<rect x="359.8" y="-662.7" width="82" height="525" rx="41" fill="currentColor"></rect>' +
+        '<rect x="551.8" y="-512.7" width="82" height="225" rx="41" fill="currentColor"></rect>' +
+        '<g transform="translate(724, -718) scale(0.96) translate(-729.61, 729.61)">' +
+        '<path d="M729.61-557.69q-6,0-8-6Q706.38-622 664.19-664.19t-100.5-57.42q-6-2-6-8q0-7 6-8q58.31-15.23 100.5-57.42t57.42-100.5q2-6 8-6q7,0 8,6q15.85,58.31 57.8,100.53t100.12,57.4q6,1 6,8q0,6-6,8q-58.31,15.23-100.5,57.42t-57.42,100.5q-1,6-8,6Z" fill="currentColor"></path>' +
+        '</g>' +
+        '</g>' +
+        '</svg>'
+      );
+    }
+
+    /**
+     * Walks up the React Fiber tree from a composer footer to locate `<S4.Provider value={Dd}>`
+     * (`{ isOn: false, convId, start, stop }`) and invokes `.start()` directly when the input box
+     * contains text (so `Suc` does not mount `[data-testid="voice-start-button"]`).
+     */
+    function tryStartVoiceViaFiber(scopeEl) {
+      const footerEl =
+        scopeEl && scopeEl.classList && scopeEl.classList.contains('agy-composer-footer')
+          ? scopeEl
+          : (scopeEl && scopeEl.querySelector ? scopeEl.querySelector('.agy-composer-footer') : null) ||
+            document.querySelector('.agy-composer-footer');
+      if (!footerEl) return false;
+
+      let curr = getReactFiber(footerEl);
+      let depth = 0;
+      while (curr && depth < 45) {
+        const props = curr.memoizedProps;
+        const val = props && props.value;
+        if (
+          val &&
+          typeof val === 'object' &&
+          typeof val.start === 'function' &&
+          typeof val.stop === 'function' &&
+          val.isOn === false
+        ) {
+          try {
+            val.start();
+            return true;
+          } catch {}
+        }
+        curr = curr.return;
+        depth++;
+      }
+      return false;
+    }
+
+    let voiceSwitchTimer = null;
+
+    /**
+     * Ends the Voice Agent session in the previous conversation thread (`[data-testid="voice-dock-end"]`)
+     * and immediately starts Voice Agent mode in the current conversation thread (`composerFooterEl`).
+     */
+    function switchVoiceAgentToCurrentThread(composerFooterEl) {
+      if (voiceSwitchTimer) {
+        clearInterval(voiceSwitchTimer);
+        voiceSwitchTimer = null;
+      }
+
+      const dockEndBtn = document.querySelector('[data-testid="voice-dock-end"]');
+      if (dockEndBtn) {
+        dockEndBtn.click();
+      } else {
+        const otherEndBtn = document.querySelector('[data-testid="voice-call-end"], [data-testid="voice-end-button"]');
+        if (otherEndBtn && (!composerFooterEl || !composerFooterEl.contains(otherEndBtn))) {
+          otherEndBtn.click();
+        }
+      }
+
+      let attempts = 0;
+      const maxAttempts = 60; // 60 * 25ms = 1.5s max wait
+
+      const tryActivateHere = () => {
+        attempts++;
+        const scope =
+          composerFooterEl && document.body.contains(composerFooterEl)
+            ? composerFooterEl.closest('[data-testid="agent-input-box"]') || composerFooterEl
+            : document;
+
+        // 1. Prefer clicking the native `[data-testid="voice-start-button"]` once React mounts it
+        const nativeStartBtn =
+          scope.querySelector('[data-testid="voice-start-button"]') ||
+          scope.querySelector('[data-testid="voice-live-pill"] button:not([data-testid="voice-end-button"])');
+        if (nativeStartBtn) {
+          if (voiceSwitchTimer) {
+            clearInterval(voiceSwitchTimer);
+            voiceSwitchTimer = null;
+          }
+          nativeStartBtn.click();
+          return true;
+        }
+
+        // 2. Fallback: if the composer has text so `Suc` hides `Muc`, invoke `S4.Provider.value.start()` directly
+        if (attempts >= 2 && !document.querySelector('[data-testid="voice-dock-end"]')) {
+          if (tryStartVoiceViaFiber(scope)) {
+            if (voiceSwitchTimer) {
+              clearInterval(voiceSwitchTimer);
+              voiceSwitchTimer = null;
+            }
+            return true;
+          }
+        }
+
+        if (attempts >= maxAttempts && voiceSwitchTimer) {
+          clearInterval(voiceSwitchTimer);
+          voiceSwitchTimer = null;
+        }
+        return false;
+      };
+
+      requestAnimationFrame(() => {
+        if (!tryActivateHere()) {
+          voiceSwitchTimer = setInterval(tryActivateHere, 25);
+        }
+      });
+    }
+
+    /**
+     * Restores any disabled send buttons that were temporarily hidden while our Voice Agent
+     * switch button was occupying the native Voice Agent slot.
+     */
+    function restoreHiddenSendButtons(rootScope) {
+      const scope = rootScope || document;
+      const hiddenEls = scope.querySelectorAll('[' + HIDDEN_SEND_ATTR + '="true"]');
+      for (let i = 0; i < hiddenEls.length; i++) {
+        hiddenEls[i].removeAttribute(HIDDEN_SEND_ATTR);
+        hiddenEls[i].style.display = '';
+      }
+    }
+
+    /**
+     * Synchronizes the one-click Voice Agent switch buttons:
+     * 1. Inside `.agy-composer-footer` (`[data-testid="agy-voice-switch-here-button"]`) in the exact
+     *    slot where `[data-testid="voice-live-pill"]` sits when no other thread holds the voice session.
+     * 2. Inside the floating bottom-right voice dock (`[data-testid="agy-voice-dock-switch-here"]`)
+     *    right beside `[data-testid="voice-dock-mute"]` and `[data-testid="voice-dock-end"]`.
+     */
+    function syncVoiceAgentSwitchButtons() {
+      const dockEndBtn = document.querySelector('[data-testid="voice-dock-end"]');
+
+      if (!dockEndBtn) {
+        const staleComposerBtns = document.querySelectorAll('[data-testid="' + VOICE_SWITCH_BTN_TEST_ID + '"]');
+        for (let i = 0; i < staleComposerBtns.length; i++) {
+          const wrapper = staleComposerBtns[i].closest('[data-agy-voice-switch-wrapper="true"]') || staleComposerBtns[i];
+          wrapper.remove();
+        }
+        const staleDockBtns = document.querySelectorAll('[data-testid="' + VOICE_DOCK_SWITCH_TEST_ID + '"]');
+        for (let i = 0; i < staleDockBtns.length; i++) {
+          staleDockBtns[i].remove();
+        }
+        restoreHiddenSendButtons(document);
+        return;
+      }
+
+      // 1. Mount `[data-testid="agy-voice-switch-here-button"]` inside each visible `.agy-composer-footer`
+      //    that lacks a native `[data-testid="voice-live-pill"]`.
+      const footers = document.querySelectorAll('.agy-composer-footer');
+      for (let i = 0; i < footers.length; i++) {
+        const footer = footers[i];
+        const hasNativeVoicePill = Boolean(footer.querySelector('[data-testid="voice-live-pill"]'));
+        if (hasNativeVoicePill) {
+          const existing = footer.querySelector('[data-testid="' + VOICE_SWITCH_BTN_TEST_ID + '"]');
+          if (existing) {
+            const wrap = existing.closest('[data-agy-voice-switch-wrapper="true"]') || existing;
+            wrap.remove();
+          }
+          restoreHiddenSendButtons(footer);
+          continue;
+        }
+
+        const sendBtn = footer.querySelector(
+          '[data-testid="send-button"], [data-testid="send-button-loading"], [data-testid="send-button-pending"], .agy-send-button'
+        );
+        const actionGroup = sendBtn
+          ? sendBtn.closest('.flex.items-center.gap-1\\.5') || sendBtn.parentElement
+          : footer.querySelector('.shrink-0.flex.items-center');
+        if (!actionGroup) continue;
+
+        let switchBtn = actionGroup.querySelector('[data-testid="' + VOICE_SWITCH_BTN_TEST_ID + '"]');
+        let switchWrapper = switchBtn ? switchBtn.closest('[data-agy-voice-switch-wrapper="true"]') : null;
+
+        if (!switchBtn) {
+          switchWrapper = document.createElement('span');
+          switchWrapper.className = 'relative flex';
+          switchWrapper.setAttribute('data-agy-voice-switch-wrapper', 'true');
+
+          const pillSpan = document.createElement('span');
+          pillSpan.className =
+            'relative flex h-7 rounded-full text-xs font-medium transition-colors duration-150 ease-expo-out bg-foreground text-background hover:opacity-85';
+
+          switchBtn = document.createElement('button');
+          switchBtn.type = 'button';
+          switchBtn.setAttribute('data-testid', VOICE_SWITCH_BTN_TEST_ID);
+          switchBtn.setAttribute('aria-label', 'Switch Voice Agent to this conversation');
+          switchBtn.title = 'Switch Voice Agent to this conversation (ends active session in previous thread)';
+          switchBtn.className =
+            'h-7 w-7 rounded-full flex items-center justify-center cursor-pointer select-none outline-none transition-colors duration-150 ease-expo-out focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-card';
+          switchBtn.innerHTML = buildVoiceAgentIconSvg();
+
+          switchBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            switchVoiceAgentToCurrentThread(footer);
+          });
+
+          pillSpan.appendChild(switchBtn);
+          switchWrapper.appendChild(pillSpan);
+
+          const anchorTarget =
+            sendBtn && sendBtn.parentElement && sendBtn.parentElement !== actionGroup
+              ? sendBtn.parentElement
+              : sendBtn;
+          if (anchorTarget && anchorTarget.parentElement === actionGroup) {
+            actionGroup.insertBefore(switchWrapper, anchorTarget);
+          } else {
+            actionGroup.appendChild(switchWrapper);
+          }
+        }
+
+        // Match native `Suc` behavior: when the input box is empty (`send-button` is disabled),
+        // hide the disabled send button so the Voice Agent button occupies its exact native slot.
+        // When the user types text (`send-button` becomes enabled), show both side-by-side.
+        if (sendBtn && sendBtn.getAttribute('data-testid') === 'send-button') {
+          const sendTarget =
+            sendBtn.parentElement && sendBtn.parentElement !== actionGroup ? sendBtn.parentElement : sendBtn;
+          if (sendBtn.disabled) {
+            if (sendTarget.getAttribute(HIDDEN_SEND_ATTR) !== 'true') {
+              sendTarget.setAttribute(HIDDEN_SEND_ATTR, 'true');
+              sendTarget.style.display = 'none';
+            }
+          } else if (sendTarget.getAttribute(HIDDEN_SEND_ATTR) === 'true') {
+            sendTarget.removeAttribute(HIDDEN_SEND_ATTR);
+            sendTarget.style.display = '';
+          }
+        }
+      }
+
+      // 2. Also mount `[data-testid="agy-voice-dock-switch-here"]` inside the floating bottom-right
+      //    voice dock pill right before `[data-testid="voice-dock-end"]` for quick switching.
+      const dockPill = dockEndBtn.parentElement;
+      if (dockPill && !dockPill.querySelector('[data-testid="' + VOICE_DOCK_SWITCH_TEST_ID + '"]')) {
+        const dockSwitchBtn = document.createElement('button');
+        dockSwitchBtn.type = 'button';
+        dockSwitchBtn.setAttribute('data-testid', VOICE_DOCK_SWITCH_TEST_ID);
+        dockSwitchBtn.setAttribute('aria-label', 'Switch Voice Agent to current conversation');
+        dockSwitchBtn.title = 'Switch Voice Agent to this conversation';
+        dockSwitchBtn.className =
+          'h-8 w-8 rounded-full bg-foreground text-background hover:opacity-85 flex items-center justify-center cursor-pointer select-none outline-none transition-colors duration-150 ease-expo-out focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-card';
+        dockSwitchBtn.innerHTML = buildVoiceAgentIconSvg();
+        dockSwitchBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const activeFooter = document.querySelector('.agy-composer-footer');
+          switchVoiceAgentToCurrentThread(activeFooter);
+        });
+        dockPill.insertBefore(dockSwitchBtn, dockEndBtn);
+      }
+    }
+
     function runMainWorldPass() {
       injectOpenInExplorerMenuItem();
       mountUsageLimitPill();
+      syncVoiceAgentSwitchButtons();
     }
 
     let rafId = null;
@@ -1111,7 +1386,12 @@
     });
 
     if (document.body) {
-      obs.observe(document.body, { childList: true, subtree: true });
+      obs.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['disabled']
+      });
       runMainWorldPass();
       setTimeout(() => fetchQuotaGroups(false), 1200);
       setInterval(() => fetchQuotaGroups(false), 60000);

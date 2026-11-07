@@ -1,6 +1,6 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.6.0-blue)
+![Version](https://img.shields.io/badge/version-1.7.0-blue)
 ![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.0%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
@@ -17,6 +17,7 @@ Zero-dependency Electron ASAR binary patcher and UI customization suite for Goog
 | Top-header Settings button | `[data-testid="header-settings-button"]` | None | Places a native `SettingsIcon` button beside the hamburger toggle in the top-left header bar and hides the bottom Settings footer bar so the `Conversations` list extends to the bottom of the window. |
 | View in File Explorer (3-dot menu) | `[data-testid="conversation-open-folder-menu-item"]` | None | Injects a flush `View in File Explorer` option inside the 3-dot conversation hover menu (`[data-testid="conversation-kebab"]`) whenever that conversation thread is connected to a local project folder on disk. |
 | Always-on Usage Limit pill | `[data-testid="header-usage-limit-pill"]` | None | Mounts a compact `h-7` usage indicator pill directly to the left of the top-right 3-dot button and `Open IDE` toolbar, displaying live remaining quota percentage, reset countdown, and a hover/click breakdown popover. |
+| One-click Voice Agent switch | `[data-testid="agy-voice-switch-here-button"]` | None | Keeps the Voice Agent button mounted inside the current conversation's composer bar (and adds a quick-switch button to the floating voice dock) when a Voice Agent session is active in another thread, ending the previous session and activating Voice Agent mode in the current thread in one click. |
 | Full Zoom and Reload shortcuts | `window:zoom-*` / `agy-sidebar-toggle:reload-window` | `Ctrl++`, `Ctrl+-`, `Ctrl+0`, `Ctrl+R` | Restores `Ctrl++` / `Ctrl+=` (`Zoom In`), `Ctrl+-` (`Zoom Out`), `Ctrl+0` (`Reset Zoom`), and `Ctrl+R` / `Ctrl+Shift+R` / `F5` (`Reload`), and adds `Reload` plus shortcut labels inside the `View` menu. |
 | Side-panel layout fix | `[data-side-panel-focus-scope="true"] > div[data-active-tab-id]` | None | Scopes window-control right padding strictly to the outer side-panel tab header so inner tab content wrappers (`VHc`) never render a blank 222px right column. |
 | Changelog menu item | `[data-testid="title-menu-bar-option"]` | None | Injects a flush `Changelog` button directly below `Version 2.29.0` inside the `Antigravity` top-bar dropdown menu that opens `https://antigravity.google/docs/changelog` via `shell:open-external`. |
@@ -106,7 +107,7 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.6.0"` | Semantic version of the patch payload. |
+| `version` | `string` | `"1.7.0"` | Semantic version of the patch payload. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
@@ -140,6 +141,7 @@ When Antigravity Desktop installs an update, the installer replaces `resources/a
 
 | Version | Highlights |
 | :--- | :--- |
+| `1.7.0` | Added a one-click Voice Agent switch button (`data-testid="agy-voice-switch-here-button"`) inside the composer bar (and `data-testid="agy-voice-dock-switch-here"` inside the floating voice dock) when a Voice Agent session is active in another conversation thread, automatically ending the previous thread's voice session and starting Voice Agent mode in the current conversation. |
 | `1.6.0` | Added `View in File Explorer` to conversation 3-dot hover menus for local project threads, added an always-on `Usage Limit` pill to the left of the top-right `...` and `Open IDE` toolbar, and mapped `Ctrl++` / `Ctrl+=`, `Ctrl+-`, `Ctrl+0`, and `Ctrl+R` / `View -> Reload`. |
 | `1.5.0` | Added a flush `Changelog` item below `Version 2.29.0` in the `Antigravity` dropdown menu (`https://antigravity.google/docs/changelog`). |
 | `1.4.0` | Fixed Antigravity's broken `View -> Reset Zoom` menu item and bound `Ctrl+0` / `Ctrl+Numpad0` to `window:reset-zoom`. |
