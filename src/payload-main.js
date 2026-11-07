@@ -165,6 +165,31 @@
         return { ok: false, error: String(err && err.message ? err.message : err) };
       }
     });
+
+    // Record `app.asar` size/mtime at process startup. Because Antigravity keeps its main
+    // process running in the Windows system tray (`runInBackground = true`) when all windows
+    // are closed, modifying `app.asar` while the app is running leaves the tray process with
+    // a stale in-memory ASAR header table. If `app.asar` has changed on disk when the user
+    // closes all windows to restart the app, force a clean process quit so the next launch
+    // reads the updated ASAR header.
+    const asarFilePath = path.resolve(__dirname, '..');
+    let bootAsarSize = null;
+    let bootAsarMtimeMs = null;
+    try {
+      const st = fs.statSync(asarFilePath);
+      bootAsarSize = st.size;
+      bootAsarMtimeMs = st.mtimeMs;
+    } catch {}
+
+    app.on('window-all-closed', () => {
+      try {
+        if (bootAsarSize === null) return;
+        const cur = fs.statSync(asarFilePath);
+        if (cur.size !== bootAsarSize || cur.mtimeMs !== bootAsarMtimeMs) {
+          app.quit();
+        }
+      } catch {}
+    });
   } catch (err) {
     console.error('[agy-sidebar-toggle] Main process hook error:', err);
   }

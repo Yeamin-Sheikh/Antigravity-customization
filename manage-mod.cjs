@@ -97,7 +97,12 @@ function inspectTargetArchive(archiveBytes, archivePath, preloadPayload, mainPay
     warnings.push('Could not read Electron fuse sentinel from executable; proceeding with standard ASAR integrity blocks');
   }
 
-  const alreadyInstalled = Boolean(rawPreload?.includes(marker) || rawMain?.includes(marker));
+  const knownMarkers = [
+    marker,
+    '/* === AGY_SIDEBAR_NAV_TOGGLE_MOD === */',
+    '// BEGIN AGY SIDEBAR TOGGLE MOD'
+  ].filter(Boolean);
+  const alreadyInstalled = knownMarkers.some((m) => Boolean(rawPreload?.includes(m) || rawMain?.includes(m)));
 
   if (rawPreload !== null && rawMain !== null) {
     const cleanPreload = stripExistingMarkerBlock(rawPreload, marker);

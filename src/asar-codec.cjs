@@ -162,15 +162,27 @@ function verifyCommonJsCompiles(sourceCode, filename) {
 }
 
 /**
- * Strips any previously injected mod block starting at `marker` so re-installs or updates
- * are idempotent and never duplicate code.
+ * Strips any previously injected mod block starting at `marker` (or legacy markers)
+ * so re-installs or updates are idempotent and never duplicate code.
  */
 function stripExistingMarkerBlock(sourceText, marker) {
-  const idx = sourceText.indexOf(marker);
-  if (idx === -1) {
+  const markers = [
+    marker,
+    '/* === AGY_SIDEBAR_NAV_TOGGLE_MOD === */',
+    '// BEGIN AGY SIDEBAR TOGGLE MOD'
+  ].filter(Boolean);
+
+  let earliestIdx = -1;
+  for (const m of markers) {
+    const idx = sourceText.indexOf(m);
+    if (idx !== -1 && (earliestIdx === -1 || idx < earliestIdx)) {
+      earliestIdx = idx;
+    }
+  }
+  if (earliestIdx === -1) {
     return sourceText;
   }
-  return sourceText.slice(0, idx).trimEnd() + '\n';
+  return sourceText.slice(0, earliestIdx).trimEnd() + '\n';
 }
 
 /**
