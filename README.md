@@ -1,6 +1,6 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.8.0-blue)
+![Version](https://img.shields.io/badge/version-1.8.1-blue)
 ![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.0%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
@@ -107,7 +107,7 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.8.0"` | Semantic version of the patch payload. |
+| `version` | `string` | `"1.8.1"` | Semantic version of the patch payload. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
@@ -141,6 +141,7 @@ When Antigravity Desktop installs an update, the installer replaces `resources/a
 
 | Version | Highlights |
 | :--- | :--- |
+| `1.8.1` | Filtered the top-right `[data-testid="header-usage-limit-pill"]` indicator strictly to Gemini's 5-hour and 7-day (weekly) quota buckets, excluding Claude and other non-Gemini model buckets. |
 | `1.8.0` | Added the weekly usage limit alongside the 5-hour usage limit inside the top-right `[data-testid="header-usage-limit-pill"]` indicator, and fixed the top-right `[data-testid="pane-titlebar-toolbar"]` padding when the 35px top menu bar is collapsed on the New Conversation / Home screen so Windows' native `- [] X` overlay buttons never overlap the Usage Limit pill or `Open IDE` button. |
 | `1.7.0` | Added a one-click Voice Agent switch button (`data-testid="agy-voice-switch-here-button"`) inside the composer bar (and `data-testid="agy-voice-dock-switch-here"` inside the floating voice dock) when a Voice Agent session is active in another conversation thread, automatically ending the previous thread's voice session and starting Voice Agent mode in the current conversation. |
 | `1.6.0` | Added `View in File Explorer` to conversation 3-dot hover menus for local project threads, added an always-on `Usage Limit` pill to the left of the top-right `...` and `Open IDE` toolbar, and mapped `Ctrl++` / `Ctrl+=`, `Ctrl+-`, `Ctrl+0`, and `Ctrl+R` / `View -> Reload`. |

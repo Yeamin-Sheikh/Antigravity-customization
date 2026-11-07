@@ -702,8 +702,35 @@
     }
 
     /**
-     * Collects current model quota and bucket summaries from both `modelSelectorContext`
-     * and `quotaGroupsCache`.
+     * Checks whether a group/bucket/model name belongs to Gemini vs Claude/other models.
+     */
+    function isGeminiText(str) {
+      return Boolean(str && String(str).toLowerCase().indexOf('gemini') !== -1);
+    }
+
+    function isNonGeminiText(str) {
+      if (!str) return false;
+      const s = String(str).toLowerCase();
+      return (
+        s.indexOf('claude') !== -1 ||
+        s.indexOf('other model') !== -1 ||
+        s.indexOf('other-model') !== -1 ||
+        s.indexOf('anthropic') !== -1 ||
+        s.indexOf('gpt') !== -1 ||
+        s.indexOf('openai') !== -1 ||
+        s.indexOf('sonnet') !== -1 ||
+        s.indexOf('opus') !== -1 ||
+        s.indexOf('haiku') !== -1 ||
+        s.indexOf('oss') !== -1 ||
+        s.indexOf('llama') !== -1 ||
+        s.indexOf('mistral') !== -1 ||
+        s.indexOf('deepseek') !== -1
+      );
+    }
+
+    /**
+     * Collects Gemini 5-hour and 7-day (weekly) quota summaries from `quotaGroupsCache`
+     * (with fallback to Gemini entries in `modelSelectorContext`), excluding Claude and other models.
      */
     function collectUsageSummary() {
       let selectedModel = null;
@@ -717,35 +744,62 @@
         }
       }
 
+      const selectedIsGemini =
+        selectedModel && isGeminiText(selectedModel.label) && !isNonGeminiText(selectedModel.label);
+      const selectedGeminiTier =
+        selectedIsGemini && String(selectedModel.label).toLowerCase().indexOf('flash') !== -1 ? 'flash' : 'pro';
+
       const rows = [];
       let primaryFraction = null;
       let primaryResetDate = null;
-      let primaryLabel = selectedModel && selectedModel.label ? selectedModel.label : 'Model Quota';
+      let primaryLabel = 'Gemini (5h limit)';
+      let fallbackPrimaryFraction = null;
+      let fallbackPrimaryResetDate = null;
+      let fallbackPrimaryLabel = 'Gemini (5h limit)';
+      let fallbackPrimaryIsExplicit = false;
+
       let weeklyFraction = null;
       let weeklyResetDate = null;
-      let weeklyLabel = 'Weekly limit';
+      let weeklyLabel = 'Gemini (7d limit)';
       let fallbackWeeklyFraction = null;
       let fallbackWeeklyResetDate = null;
-      let fallbackWeeklyLabel = 'Weekly limit';
-
-      if (selectedModel && selectedModel.quotaInfo && typeof selectedModel.quotaInfo.remainingFraction === 'number') {
-        primaryFraction = selectedModel.quotaInfo.remainingFraction;
-        primaryResetDate = parseResetDate(selectedModel.quotaInfo.resetTime);
-      }
+      let fallbackWeeklyLabel = 'Gemini (7d limit)';
+      let fallbackWeeklyIsExplicit = false;
 
       if (Array.isArray(quotaGroupsCache) && quotaGroupsCache.length > 0) {
         for (let i = 0; i < quotaGroupsCache.length; i++) {
           const grp = quotaGroupsCache[i];
-          const buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
-          const matchesSelectedModel =
-            !selectedModel ||
-            !grp.displayName ||
-            selectedModel.label.toLowerCase().indexOf(grp.displayName.toLowerCase()) !== -1 ||
-            grp.displayName.toLowerCase().indexOf(selectedModel.label.toLowerCase()) !== -1;
+          if (!grp) continue;
+          const grpText = String((grp.displayName || '') + ' ' + (grp.description || '')).toLowerCase();
+          const grpIsGemini = isGeminiText(grpText);
+          const grpIsNonGemini = isNonGeminiText(grpText);
 
-          for (let j = 0; j < buckets.length; j++) {
-            const b = buckets[j];
-            if (b && b.disabled) continue;
+          // Skip groups that belong to Claude or other non-Gemini models
+          if (grpIsNonGemini && !grpIsGemini) {
+            continue;
+          }
+
+          const rawBuckets = Array.isArray(grp.buckets) ? grp.buckets : [];
+          const validBuckets = [];
+          for (let j = 0; j < rawBuckets.length; j++) {
+            const b = rawBuckets[j];
+            if (!b || b.disabled) continue;
+            const bText = String(
+              (b.displayName || '') + ' ' + (b.bucketId || '') + ' ' + (b.description || '')
+            ).toLowerCase();
+            // Strictly exclude Claude and other non-Gemini model buckets
+            if (isNonGeminiText(bText)) continue;
+            validBuckets.push({
+              bucket: b,
+              isExplicitGemini: grpIsGemini || isGeminiText(bText)
+            });
+          }
+
+          if (validBuckets.length === 0) continue;
+
+          for (let j = 0; j < validBuckets.length; j++) {
+            const b = validBuckets[j].bucket;
+            const isExplicitGemini = validBuckets[j].isExplicitGemini;
             const frac =
               b && b.remaining && b.remaining.case === 'remainingFraction' && typeof b.remaining.value === 'number'
                 ? b.remaining.value
@@ -755,25 +809,51 @@
             const rDate = parseResetDate(b.resetTime);
             const winStr = String((b && b.window) || '').trim().toLowerCase();
             const metaStr = String(
-              ((b && b.displayName) || '') +
+              grpText +
+                ' ' +
+                ((b && b.displayName) || '') +
                 ' ' +
                 ((b && b.bucketId) || '') +
                 ' ' +
-                ((b && b.description) || '')
+                ((b && b.description) || '') +
+                ' ' +
+                winStr
             ).toLowerCase();
-            const isWeeklyBucket =
+
+            const isExplicitWeekly =
               winStr === 'weekly' ||
               winStr === '7d' ||
               winStr === '1w' ||
               winStr === '168h' ||
+              /^([2-9]|\d{2,})d$/.test(winStr) ||
               metaStr.indexOf('week') !== -1 ||
-              (rDate && rDate.getTime() - Date.now() > 24 * 3600 * 1000 && buckets.length > 1 && j > 0);
+              metaStr.indexOf('7d') !== -1 ||
+              metaStr.indexOf('7 day') !== -1 ||
+              metaStr.indexOf('7-day') !== -1 ||
+              metaStr.indexOf('168h') !== -1;
+
+            const isExplicitFiveHour =
+              winStr === '5h' ||
+              winStr === 'daily' ||
+              metaStr.indexOf('5h') !== -1 ||
+              metaStr.indexOf('5 hour') !== -1 ||
+              metaStr.indexOf('5-hour') !== -1;
+
+            const isWeeklyBucket =
+              isExplicitWeekly ||
+              (!isExplicitFiveHour && Boolean(rDate && rDate.getTime() - Date.now() > 6 * 3600 * 1000));
+
+            const matchesPreferredTier =
+              isExplicitGemini &&
+              (metaStr.indexOf(selectedGeminiTier) !== -1 ||
+                (metaStr.indexOf('pro') === -1 && metaStr.indexOf('flash') === -1));
 
             const title = grp.displayName
-              ? buckets.length > 1
+              ? validBuckets.length > 1
                 ? grp.displayName + ' (' + formatBucketWindow(b) + ')'
                 : grp.displayName
-              : formatBucketWindow(b);
+              : b.displayName || formatBucketWindow(b);
+
             rows.push({
               title,
               fraction: frac,
@@ -784,24 +864,47 @@
 
             if (frac !== null) {
               if (isWeeklyBucket) {
-                if (matchesSelectedModel && weeklyFraction === null) {
+                if (matchesPreferredTier && weeklyFraction === null) {
                   weeklyFraction = frac;
                   weeklyResetDate = rDate;
                   weeklyLabel = title;
                 }
-                if (fallbackWeeklyFraction === null || frac < fallbackWeeklyFraction) {
+                if (isExplicitGemini && (!fallbackWeeklyIsExplicit || fallbackWeeklyFraction === null)) {
+                  fallbackWeeklyFraction = frac;
+                  fallbackWeeklyResetDate = rDate;
+                  fallbackWeeklyLabel = title;
+                  fallbackWeeklyIsExplicit = true;
+                } else if (!isExplicitGemini && fallbackWeeklyFraction === null) {
                   fallbackWeeklyFraction = frac;
                   fallbackWeeklyResetDate = rDate;
                   fallbackWeeklyLabel = title;
                 }
-              } else if (primaryFraction === null && matchesSelectedModel) {
-                primaryFraction = frac;
-                primaryResetDate = rDate;
-                primaryLabel = title;
+              } else {
+                if (matchesPreferredTier && primaryFraction === null) {
+                  primaryFraction = frac;
+                  primaryResetDate = rDate;
+                  primaryLabel = title;
+                }
+                if (isExplicitGemini && (!fallbackPrimaryIsExplicit || fallbackPrimaryFraction === null)) {
+                  fallbackPrimaryFraction = frac;
+                  fallbackPrimaryResetDate = rDate;
+                  fallbackPrimaryLabel = title;
+                  fallbackPrimaryIsExplicit = true;
+                } else if (!isExplicitGemini && fallbackPrimaryFraction === null) {
+                  fallbackPrimaryFraction = frac;
+                  fallbackPrimaryResetDate = rDate;
+                  fallbackPrimaryLabel = title;
+                }
               }
             }
           }
         }
+      }
+
+      if (primaryFraction === null && fallbackPrimaryFraction !== null) {
+        primaryFraction = fallbackPrimaryFraction;
+        primaryResetDate = fallbackPrimaryResetDate;
+        primaryLabel = fallbackPrimaryLabel;
       }
 
       if (weeklyFraction === null && fallbackWeeklyFraction !== null) {
@@ -810,11 +913,24 @@
         weeklyLabel = fallbackWeeklyLabel;
       }
 
+      // Fallback to Gemini model options only if quotaGroupsCache has not resolved yet
+      if (
+        primaryFraction === null &&
+        selectedIsGemini &&
+        selectedModel.quotaInfo &&
+        typeof selectedModel.quotaInfo.remainingFraction === 'number'
+      ) {
+        primaryFraction = selectedModel.quotaInfo.remainingFraction;
+        primaryResetDate = parseResetDate(selectedModel.quotaInfo.resetTime);
+        primaryLabel = selectedModel.label;
+      }
+
       if (rows.length === 0 && modelOptions.length > 0) {
         const seenLabels = new Set();
         for (let i = 0; i < modelOptions.length; i++) {
           const m = modelOptions[i];
           if (!m || !m.label || seenLabels.has(m.label)) continue;
+          if (!isGeminiText(m.label) || isNonGeminiText(m.label)) continue;
           if (m.quotaInfo && typeof m.quotaInfo.remainingFraction === 'number') {
             seenLabels.add(m.label);
             const rDate = parseResetDate(m.quotaInfo.resetTime);
@@ -825,24 +941,13 @@
               isWeekly: false,
               subtext: formatResetCountdown(rDate, true)
             });
+            if (primaryFraction === null) {
+              primaryFraction = m.quotaInfo.remainingFraction;
+              primaryResetDate = rDate;
+              primaryLabel = m.label;
+            }
           }
         }
-      }
-
-      if (primaryFraction === null && rows.length > 0) {
-        let lowestRow = rows[0];
-        for (let i = 1; i < rows.length; i++) {
-          if (
-            !rows[i].isWeekly &&
-            typeof rows[i].fraction === 'number' &&
-            (typeof lowestRow.fraction !== 'number' || rows[i].fraction < lowestRow.fraction)
-          ) {
-            lowestRow = rows[i];
-          }
-        }
-        primaryFraction = lowestRow.fraction;
-        primaryResetDate = lowestRow.resetDate;
-        primaryLabel = lowestRow.title;
       }
 
       // Also check if native context window indicator is mounted
@@ -856,7 +961,7 @@
       }
 
       return {
-        selectedModelLabel: selectedModel && selectedModel.label ? selectedModel.label : null,
+        selectedModelLabel: selectedIsGemini ? selectedModel.label : primaryLabel,
         primaryFraction,
         primaryResetDate,
         primaryLabel,
