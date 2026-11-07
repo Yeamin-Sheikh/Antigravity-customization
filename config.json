@@ -1,20 +1,11 @@
 {
   "modName": "antigravity-sidebar-toggle",
-  "version": "1.5.0",
-  "marker": "// BEGIN AGY SIDEBAR TOGGLE MOD",
+  "version": "1.6.0",
   "collapsedByDefault": true,
   "shortcutKey": "m",
-  "changelogUrl": "https://antigravity.google/docs/changelog",
-  "preferencesFileName": "sidebar-toggle-config.json",
   "storageKey": "agy.sidebarNavCollapsed.v1",
-  "selectors": {
-    "sidebarRoot": "[role=\"navigation\"][aria-label=\"Sidebar\"]",
-    "navItemsContainer": "[data-testid=\"sidebar-navigation-items\"]",
-    "titleMenuBar": "[data-testid=\"title-menu-bar\"]",
-    "settingsButton": "[data-testid=\"settings-button\"]",
-    "searchButton": "[data-testid=\"sidebar-search-button\"]",
-    "sidebarToggleButton": "[data-testid=\"sidebar-toggle\"]",
-    "newConversationButton": "[data-testid=\"new-conversation-button\"]",
-    "automationsButton": "[data-testid=\"automations-button\"]"
-  }
+  "preferencesFileName": "sidebar-toggle-config.json",
+  "changelogUrl": "https://antigravity.google/docs/changelog",
+  "marker": "/* === AGY_SIDEBAR_NAV_TOGGLE_MOD === */",
+  "description": "Unifies the sidebar navigation collapse toggle and the 35px top menu bar toggle into a single flush MenuIcon button (Ctrl+Alt+M), moves Settings to the top header bar, fixes View -> Reset Zoom (Ctrl+0), adds Changelog to the Antigravity menu, adds View in File Explorer to conversation 3-dot menus for local project threads, and displays an always-on Usage Limit pill to the left of the top-right Open IDE toolbar."
 }

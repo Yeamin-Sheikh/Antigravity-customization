@@ -17,10 +17,14 @@
  *    to the bottom of the sidebar, and mounts a native Settings icon button
  *    (`[data-testid="header-settings-button"]`) in the top-left header bar right beside the
  *    unified hamburger menu toggle button (`[data-testid="sidebar-nav-collapse-toggle"]`).
- * 3. Persists the unified collapsed/expanded preference across sessions using three synchronized layers:
- *    - `localStorage` (`agy.sidebarNavCollapsed.v1`) for instant zero-flicker application on startup
- *    - Antigravity's built-in `storage:get-items` / `storage:update-items` (`app_storage.json`)
- *    - Our dedicated main-process JSON config (`%APPDATA%\Antigravity\sidebar-toggle-config.json`)
+ * 3. Fixes `View -> Reset Zoom` (`Ctrl+0`) and injects a flush `Changelog` option inside the
+ *    `Antigravity` menu right below `Version X.Y.Z`.
+ * 4. Injects a `View in File Explorer` option (`[data-testid="conversation-open-folder-menu-item"]`)
+ *    inside the 3-dot hover menu (`[data-testid="conversation-kebab"]`) for any conversation
+ *    thread tied to a local project folder on disk.
+ * 5. Mounts an always-visible `Usage Limit` pill (`[data-testid="header-usage-limit-pill"]`)
+ *    directly to the left of the top-right 3-dot button and `Open IDE` toolbar, displaying live
+ *    remaining quota percentage, reset countdown, and a detailed click/hover breakdown popover.
  */
 ;(() => {
   'use strict';
@@ -49,6 +53,7 @@
   const LEGACY_TOPBAR_TEST_ID = 'title-menubar-collapse-toggle';
   const STYLE_ELEMENT_ID = 'agy-sidebar-toggle-styles';
   const TOOLTIP_ELEMENT_ID = 'agy-sidebar-toggle-tooltip';
+  const OPEN_FOLDER_EVENT = 'agy-open-folder-request';
 
   // Resolve ipcRenderer and webFrame from either TypeScript's emitted `electron_1` binding or `require('electron')`.
   const electronModule =
@@ -68,6 +73,7 @@
   let isCollapsed = readInitialLocalStorageState();
   let hasUserToggled = false;
   let tooltipTimer = null;
+  let mainWorldInjected = false;
 
   /**
    * Reads `localStorage` synchronously so the initial DOM attribute can be applied before
@@ -187,6 +193,955 @@
   }
 
   /**
+   * Listens for `agy-open-folder-request` custom events dispatched by the Main-World Bridge
+   * when the user clicks `View in File Explorer` inside a conversation's 3-dot menu, and
+   * invokes the main-process `agy-sidebar-toggle:open-folder` handler.
+   */
+  function registerOpenFolderBridgeListener() {
+    g.addEventListener(OPEN_FOLDER_EVENT, (event) => {
+      const detail = event && event.detail ? event.detail : null;
+      if (!detail || !detail.folderPath || !ipcRenderer) {
+        return;
+      }
+      try {
+        void ipcRenderer
+          .invoke('agy-sidebar-toggle:open-folder', {
+            folderPath: detail.folderPath,
+            cascadeId: detail.cascadeId || null
+          })
+          .catch(() => undefined);
+      } catch {}
+    });
+  }
+
+  /**
+   * Main-World script executed via `webFrame.executeJavaScript`.
+   *
+   * Why this runs in the main world:
+   * Electron's `contextIsolation: true` hides React's `__reactFiber$...` properties from the
+   * isolated preload context. Running this bridge in the main world gives direct read access to:
+   * 1. `Doc` / `Eoc` fiber props (`cascadeId`) on any open 3-dot conversation menu so we can
+   *    resolve its local project folder URI from Redux `store.getState()` and `projectManagementService`,
+   *    and inject the `View in File Explorer` menu item only when the thread is tied to a local folder.
+   * 2. `cloudCodeService.retrieveUserQuotaSummary` and `modelSelectorContext` (`selectedModel.quotaInfo`)
+   *    so we can render and update the always-on Usage Limit pill on the left side of the top-right
+   *    3-dot and `Open IDE` toolbar (`[data-testid="pane-titlebar-toolbar"]`).
+   */
+  function initMainWorldBridge() {
+    if (window.__AGY_MAIN_WORLD_BRIDGE_ACTIVE__) {
+      return;
+    }
+    window.__AGY_MAIN_WORLD_BRIDGE_ACTIVE__ = true;
+
+    const OPEN_FOLDER_TEST_ID = 'conversation-open-folder-menu-item';
+    const USAGE_PILL_TEST_ID = 'header-usage-limit-pill';
+    const USAGE_POPOVER_ID = 'agy-usage-limit-popover';
+    const FOLDER_OPEN_ICON_PATH =
+      'M170-180q-29.15,0-49.58-20.42T100-250V-707.69q0-29.15 21.58-50.73T172.31-780H391.92l80,80H787.69q26.85,0 46.31,17.35T856.54-640H447.38l-80-80H172.31q-5.39,0-8.85,3.46T160-707.69v455.38q0,4.23 2.12,6.92t5.58,4.62L261-552.31H927.31L830.46-229.69q-6.85,22.54-25.65,36.11T763.08-180H170Zm60.54-60H770.77l75.46-252.31H306L230.54-240Zm0,0L306-492.31L230.54-240ZM160-640v-67.69q0-5.39 0-8.85t0-3.46v80Z';
+
+    let cachedReduxStore = null;
+    let cachedServices = null;
+    let lastClickedKebabCascadeId = null;
+    let quotaGroupsCache = null;
+    let quotaFetchInFlight = null;
+    let lastQuotaFetchTs = 0;
+    let popoverPinnedOpen = false;
+    let popoverHoverTimer = null;
+
+    function getReactFiber(el) {
+      if (!el || typeof el !== 'object') return null;
+      const keys = Object.keys(el);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0) {
+          return el[k];
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Walks up `fiber.return` from any DOM element to collect `cascadeId`, Redux `store`,
+     * `services` (`qd.Provider`), and `modelSelector` (`jtc.Provider`).
+     */
+    function inspectFiberAncestors(el) {
+      let fiber = getReactFiber(el);
+      let cascadeId = null;
+      let modelContext = null;
+
+      while (fiber) {
+        const props = fiber.memoizedProps;
+        if (props && typeof props === 'object') {
+          if (!cascadeId && typeof props.cascadeId === 'string' && props.cascadeId) {
+            cascadeId = props.cascadeId;
+          }
+          if (!cachedReduxStore) {
+            if (props.store && typeof props.store.getState === 'function') {
+              cachedReduxStore = props.store;
+            } else if (props.value && props.value.store && typeof props.value.store.getState === 'function') {
+              cachedReduxStore = props.value.store;
+            }
+          }
+          if (!cachedServices) {
+            if (props.services && props.services.core) {
+              cachedServices = props.services;
+            } else if (props.value && props.value.core && props.value.core.cloudCodeService) {
+              cachedServices = props.value;
+            }
+          }
+          if (!modelContext && props.value && typeof props.value === 'object' && ('selectedModel' in props.value || 'modelOptions' in props.value)) {
+            modelContext = props.value;
+          }
+        }
+        fiber = fiber.return;
+      }
+
+      return {
+        cascadeId,
+        store: cachedReduxStore,
+        services: cachedServices,
+        modelContext
+      };
+    }
+
+    /**
+     * Ensures `cachedReduxStore` and `cachedServices` are populated by inspecting mounted elements.
+     */
+    function ensureCoreContexts() {
+      if (cachedReduxStore && cachedServices) {
+        return;
+      }
+      const probeSelectors = [
+        '[data-testid="model-selector-trigger"]',
+        '[data-testid="sidebar-search-button"]',
+        '[data-testid="conversation-kebab"]',
+        '[data-testid="title-menu-bar"]'
+      ];
+      for (let i = 0; i < probeSelectors.length; i++) {
+        const el = document.querySelector(probeSelectors[i]);
+        if (el) {
+          inspectFiberAncestors(el);
+          if (cachedReduxStore && cachedServices) {
+            return;
+          }
+        }
+      }
+    }
+
+    /**
+     * Extracts a raw URI or path string from a string or URI/Workspace object.
+     */
+    function extractRawUri(val) {
+      if (!val) return null;
+      if (typeof val === 'string') return val.trim() || null;
+      if (typeof val === 'object') {
+        if (typeof val.fsPath === 'string' && val.fsPath) return val.fsPath;
+        if (typeof val.workspaceFolderAbsoluteUri === 'string' && val.workspaceFolderAbsoluteUri) {
+          return val.workspaceFolderAbsoluteUri;
+        }
+        if (typeof val.folderUri === 'string' && val.folderUri) return val.folderUri;
+        if (typeof val.uri === 'string' && val.uri) return val.uri;
+        if (val.scheme === 'file' && typeof val.path === 'string' && val.path) {
+          return 'file://' + val.path;
+        }
+        if (typeof val.toString === 'function') {
+          try {
+            const str = val.toString();
+            if (str && str !== '[object Object]') return str;
+          } catch {}
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Converts a `file://` URI or local Windows/POSIX path into a clean local filesystem path.
+     * Returns `null` for remote/cloud URIs (`http://`, `https://`, `abfs://`, `google3://`).
+     */
+    function toLocalFilesystemPath(input) {
+      const raw = extractRawUri(input);
+      if (!raw) return null;
+      if (/^(https?|abfs|citc|google3|ssh|vscode-remote):\/\//i.test(raw)) {
+        return null;
+      }
+      if (/^file:\/\//i.test(raw)) {
+        let stripped = raw.replace(/^file:\/\/\/?/i, '');
+        try {
+          stripped = decodeURIComponent(stripped);
+        } catch {}
+        if (/^\/[a-zA-Z]:/.test(stripped)) {
+          stripped = stripped.slice(1);
+        }
+        if (/^[a-zA-Z]:/.test(stripped)) {
+          return stripped.replace(/\//g, '\\');
+        }
+        return '/' + stripped.replace(/^\/+/, '');
+      }
+      if (/^[a-zA-Z]:[\\/]/.test(raw) || /^\\\\[^\\]+/.test(raw)) {
+        return raw.replace(/\//g, '\\');
+      }
+      if (raw.indexOf('/') === 0 && raw.length > 1) {
+        return raw;
+      }
+      return null;
+    }
+
+    /**
+     * Recursively scans a project resource protobuf object for any `file://` URI.
+     */
+    function findLocalUriInResource(obj, depth) {
+      if (!obj || depth > 4) return null;
+      const direct = toLocalFilesystemPath(obj);
+      if (direct) return direct;
+      if (typeof obj !== 'object') return null;
+      const keys = Object.keys(obj);
+      for (let i = 0; i < keys.length; i++) {
+        const val = obj[keys[i]];
+        const found = findLocalUriInResource(val, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    /**
+     * Resolves a conversation's `cascadeId` to its local project/workspace folder path on disk.
+     * Returns `null` if the thread is "Outside of Project" without a workspace or is cloud-only.
+     */
+    function resolveConversationFolderPath(cascadeId) {
+      if (!cascadeId) return null;
+      ensureCoreContexts();
+
+      const state = cachedReduxStore ? cachedReduxStore.getState() : null;
+      const summaries = state && state.trajectorySummaries ? state.trajectorySummaries.summaries : null;
+      const extSummaries = state && state.trajectorySummaries ? state.trajectorySummaries.externalSummaries : null;
+      const summary = (summaries && summaries[cascadeId]) || (extSummaries && extSummaries[cascadeId]) || null;
+
+      // Cloud conversations do not live in a local folder on this PC.
+      if (summary && summary.cloud) {
+        return null;
+      }
+
+      // 1. Direct workspaceUris on the conversation's trajectoryMetadata
+      const metaUris = summary && summary.trajectoryMetadata && summary.trajectoryMetadata.workspaceUris;
+      if (Array.isArray(metaUris)) {
+        for (let i = 0; i < metaUris.length; i++) {
+          const p = toLocalFilesystemPath(metaUris[i]);
+          if (p) return p;
+        }
+      }
+
+      // 2. Direct workspaces array on the conversation summary
+      const workspaces = summary && summary.workspaces;
+      if (Array.isArray(workspaces)) {
+        for (let i = 0; i < workspaces.length; i++) {
+          const p = toLocalFilesystemPath(workspaces[i]);
+          if (p) return p;
+        }
+      }
+
+      // 3. Pending/newly created conversation workspace map in Redux
+      const newConvoUris =
+        state &&
+        state.newConvoWorkspace &&
+        state.newConvoWorkspace.workspaceUrisByCascadeId &&
+        state.newConvoWorkspace.workspaceUrisByCascadeId[cascadeId];
+      if (Array.isArray(newConvoUris)) {
+        for (let i = 0; i < newConvoUris.length; i++) {
+          const p = toLocalFilesystemPath(newConvoUris[i]);
+          if (p) return p;
+        }
+      }
+
+      // 4. Project-level folder resolution via projectId
+      const projectId =
+        (summary && summary.trajectoryMetadata && summary.trajectoryMetadata.projectId) ||
+        (state &&
+          state.newConvoWorkspace &&
+          state.newConvoWorkspace.projectIdsByCascadeId &&
+          state.newConvoWorkspace.projectIdsByCascadeId[cascadeId]) ||
+        null;
+
+      if (projectId && projectId !== 'outside-of-project') {
+        const sidebarProjects =
+          state && state.sidebarProjects && Array.isArray(state.sidebarProjects.projects)
+            ? state.sidebarProjects.projects
+            : [];
+        for (let i = 0; i < sidebarProjects.length; i++) {
+          const proj = sidebarProjects[i];
+          if (proj && proj.id === projectId && Array.isArray(proj.folderUris)) {
+            for (let j = 0; j < proj.folderUris.length; j++) {
+              const p = toLocalFilesystemPath(proj.folderUris[j]);
+              if (p) return p;
+            }
+          }
+        }
+
+        const pms = cachedServices && cachedServices.core && cachedServices.core.projectManagementService;
+        if (pms && typeof pms.getProjectStateProvider === 'function') {
+          try {
+            const prov = pms.getProjectStateProvider(projectId);
+            const projState = prov && typeof prov.getState === 'function' ? prov.getState() : null;
+            const resources =
+              projState &&
+              projState.project &&
+              projState.project.projectResources &&
+              projState.project.projectResources.resources;
+            if (Array.isArray(resources)) {
+              for (let i = 0; i < resources.length; i++) {
+                const p = findLocalUriInResource(resources[i], 0);
+                if (p) return p;
+              }
+            }
+          } catch {}
+        }
+      }
+
+      return null;
+    }
+
+    /**
+     * Tracks the `cascadeId` of whichever conversation 3-dot kebab button was most recently clicked.
+     */
+    document.addEventListener(
+      'pointerdown',
+      (e) => {
+        const kebab = e.target && e.target.closest ? e.target.closest('[data-testid="conversation-kebab"]') : null;
+        if (kebab) {
+          const info = inspectFiberAncestors(kebab);
+          if (info.cascadeId) {
+            lastClickedKebabCascadeId = info.cascadeId;
+          }
+        }
+      },
+      true
+    );
+
+    /**
+     * Injects `View in File Explorer` into any open 3-dot conversation menu if that thread
+     * is associated with a local folder on disk.
+     */
+    function injectOpenInExplorerMenuItem() {
+      const anchorItem =
+        document.querySelector('[data-testid="conversation-rename-menu-item"]') ||
+        document.querySelector('[data-testid="conversation-restore-menu-item"]') ||
+        document.querySelector('[data-testid="conversation-delete-menu-item"]');
+      if (!anchorItem || !anchorItem.parentElement) {
+        return;
+      }
+
+      const menuContainer = anchorItem.parentElement;
+      if (menuContainer.querySelector('[data-testid="' + OPEN_FOLDER_TEST_ID + '"]')) {
+        return;
+      }
+      if (menuContainer.getAttribute('data-agy-explorer-checked') === 'true') {
+        return;
+      }
+
+      const info = inspectFiberAncestors(anchorItem);
+      const cascadeId = info.cascadeId || lastClickedKebabCascadeId;
+      const folderPath = resolveConversationFolderPath(cascadeId);
+
+      menuContainer.setAttribute('data-agy-explorer-checked', 'true');
+      if (!folderPath) {
+        return;
+      }
+
+      // Clone the non-destructive menu item classes so the button sits flush with Rename / Pin / Mark Unread
+      const nonDestructiveSample =
+        menuContainer.querySelector('[data-testid="conversation-rename-menu-item"]') ||
+        menuContainer.querySelector('[data-testid="conversation-mark-read-menu-item"]') ||
+        anchorItem;
+
+      const btn = document.createElement(nonDestructiveSample.tagName.toLowerCase() === 'button' ? 'button' : 'div');
+      if (btn.tagName === 'BUTTON') {
+        btn.type = 'button';
+      } else {
+        btn.setAttribute('role', 'menuitem');
+        btn.tabIndex = 0;
+      }
+      btn.setAttribute('data-testid', OPEN_FOLDER_TEST_ID);
+      btn.title = folderPath;
+      btn.className = (nonDestructiveSample.className || '')
+        .replace(/\btext-destructive\b/g, '')
+        .replace(/\bfocus:text-destructive\b/g, '')
+        .trim();
+
+      btn.innerHTML =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" class="text-secondary-foreground shrink-0"><path d="' +
+        FOLDER_OPEN_ICON_PATH +
+        '"></path></svg><span class="truncate">View in File Explorer</span>';
+
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        window.dispatchEvent(
+          new CustomEvent(OPEN_FOLDER_EVENT, {
+            detail: { folderPath, cascadeId }
+          })
+        );
+        document.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            code: 'Escape',
+            bubbles: true,
+            cancelable: true
+          })
+        );
+      });
+
+      if (anchorItem.getAttribute('data-testid') === 'conversation-rename-menu-item') {
+        anchorItem.after(btn);
+      } else {
+        menuContainer.insertBefore(btn, anchorItem);
+      }
+    }
+
+    /**
+     * Converts a protobuf Timestamp (`{ seconds, nanos }`), Date, or ISO string into a JS Date.
+     */
+    function parseResetDate(resetTime) {
+      if (!resetTime) return null;
+      if (resetTime instanceof Date) return resetTime;
+      if (typeof resetTime === 'string' || typeof resetTime === 'number') {
+        const d = new Date(resetTime);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      if (typeof resetTime === 'object' && resetTime.seconds !== undefined) {
+        const secs = Number(resetTime.seconds);
+        if (!isNaN(secs) && secs > 0) {
+          return new Date(secs * 1000);
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Formats a reset Date into a short countdown string (`2h 14m` or `Resets in 2h 14m`).
+     */
+    function formatResetCountdown(resetDate, includePrefix) {
+      if (!resetDate) return '';
+      const diffMs = resetDate.getTime() - Date.now();
+      if (diffMs <= 0) return includePrefix ? 'Resets in <1m' : '<1m';
+      const totalMins = Math.floor(diffMs / 60000);
+      const days = Math.floor(totalMins / 1440);
+      const hours = Math.floor((totalMins % 1440) / 60);
+      const mins = totalMins % 60;
+      const shortStr =
+        days > 0
+          ? hours > 0
+            ? days + 'd ' + hours + 'h'
+            : days + 'd'
+          : hours > 0
+            ? mins > 0
+              ? hours + 'h ' + mins + 'm'
+              : hours + 'h'
+            : mins > 0
+              ? mins + 'm'
+              : '<1m';
+      return includePrefix ? 'Resets in ' + shortStr : shortStr;
+    }
+
+    /**
+     * Formats a bucket window string (`"daily"`, `"weekly"`, `"5h"`) into a clean label.
+     */
+    function formatBucketWindow(bucket) {
+      if (!bucket) return 'Usage limit';
+      const win = String(bucket.window || '').trim().toLowerCase();
+      if (win === 'daily') return 'Daily limit';
+      if (win === 'weekly') return 'Weekly limit';
+      if (/^\d+[smhd]$/.test(win)) return win + ' limit';
+      return bucket.displayName || 'Usage limit';
+    }
+
+    /**
+     * Fetches quota groups from `cloudCodeService.retrieveUserQuotaSummary`.
+     */
+    function fetchQuotaGroups(forceRefresh) {
+      ensureCoreContexts();
+      const now = Date.now();
+      if (!forceRefresh && quotaGroupsCache && now - lastQuotaFetchTs < 45000) {
+        return Promise.resolve(quotaGroupsCache);
+      }
+      if (quotaFetchInFlight && !forceRefresh) {
+        return quotaFetchInFlight;
+      }
+
+      const ccs = cachedServices && cachedServices.core && cachedServices.core.cloudCodeService;
+      if (!ccs || typeof ccs.retrieveUserQuotaSummary !== 'function') {
+        return Promise.resolve(quotaGroupsCache || []);
+      }
+
+      lastQuotaFetchTs = now;
+      quotaFetchInFlight = Promise.resolve()
+        .then(() => ccs.retrieveUserQuotaSummary(undefined, Boolean(forceRefresh)))
+        .then((res) => {
+          const groups = (res && res.response && Array.isArray(res.response.groups) ? res.response.groups : []).filter(
+            (gItem) => gItem && Array.isArray(gItem.buckets) && gItem.buckets.length > 0
+          );
+          quotaGroupsCache = groups;
+          updateUsageLimitPillUI();
+          return groups;
+        })
+        .catch(() => quotaGroupsCache || [])
+        .finally(() => {
+          quotaFetchInFlight = null;
+        });
+
+      return quotaFetchInFlight;
+    }
+
+    /**
+     * Collects current model quota and bucket summaries from both `modelSelectorContext`
+     * and `quotaGroupsCache`.
+     */
+    function collectUsageSummary() {
+      let selectedModel = null;
+      let modelOptions = [];
+      const triggerEl = document.querySelector('[data-testid="model-selector-trigger"]');
+      if (triggerEl) {
+        const info = inspectFiberAncestors(triggerEl);
+        if (info.modelContext) {
+          selectedModel = info.modelContext.selectedModel || null;
+          modelOptions = Array.isArray(info.modelContext.modelOptions) ? info.modelContext.modelOptions : [];
+        }
+      }
+
+      const rows = [];
+      let primaryFraction = null;
+      let primaryResetDate = null;
+      let primaryLabel = selectedModel && selectedModel.label ? selectedModel.label : 'Model Quota';
+
+      if (selectedModel && selectedModel.quotaInfo && typeof selectedModel.quotaInfo.remainingFraction === 'number') {
+        primaryFraction = selectedModel.quotaInfo.remainingFraction;
+        primaryResetDate = parseResetDate(selectedModel.quotaInfo.resetTime);
+      }
+
+      if (Array.isArray(quotaGroupsCache) && quotaGroupsCache.length > 0) {
+        for (let i = 0; i < quotaGroupsCache.length; i++) {
+          const grp = quotaGroupsCache[i];
+          const buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
+          for (let j = 0; j < buckets.length; j++) {
+            const b = buckets[j];
+            if (b && b.disabled) continue;
+            const frac =
+              b && b.remaining && b.remaining.case === 'remainingFraction' && typeof b.remaining.value === 'number'
+                ? b.remaining.value
+                : typeof b.remainingFraction === 'number'
+                  ? b.remainingFraction
+                  : null;
+            const rDate = parseResetDate(b.resetTime);
+            const title = grp.displayName
+              ? buckets.length > 1
+                ? grp.displayName + ' (' + formatBucketWindow(b) + ')'
+                : grp.displayName
+              : formatBucketWindow(b);
+            rows.push({
+              title,
+              fraction: frac,
+              resetDate: rDate,
+              subtext: formatResetCountdown(rDate, true) || b.description || ''
+            });
+
+            if (
+              primaryFraction === null &&
+              frac !== null &&
+              (!selectedModel ||
+                !grp.displayName ||
+                selectedModel.label.toLowerCase().indexOf(grp.displayName.toLowerCase()) !== -1 ||
+                grp.displayName.toLowerCase().indexOf(selectedModel.label.toLowerCase()) !== -1)
+            ) {
+              primaryFraction = frac;
+              primaryResetDate = rDate;
+              primaryLabel = title;
+            }
+          }
+        }
+      }
+
+      if (rows.length === 0 && modelOptions.length > 0) {
+        const seenLabels = new Set();
+        for (let i = 0; i < modelOptions.length; i++) {
+          const m = modelOptions[i];
+          if (!m || !m.label || seenLabels.has(m.label)) continue;
+          if (m.quotaInfo && typeof m.quotaInfo.remainingFraction === 'number') {
+            seenLabels.add(m.label);
+            const rDate = parseResetDate(m.quotaInfo.resetTime);
+            rows.push({
+              title: m.label,
+              fraction: m.quotaInfo.remainingFraction,
+              resetDate: rDate,
+              subtext: formatResetCountdown(rDate, true)
+            });
+          }
+        }
+      }
+
+      if (primaryFraction === null && rows.length > 0) {
+        let lowestRow = rows[0];
+        for (let i = 1; i < rows.length; i++) {
+          if (
+            typeof rows[i].fraction === 'number' &&
+            (typeof lowestRow.fraction !== 'number' || rows[i].fraction < lowestRow.fraction)
+          ) {
+            lowestRow = rows[i];
+          }
+        }
+        primaryFraction = lowestRow.fraction;
+        primaryResetDate = lowestRow.resetDate;
+        primaryLabel = lowestRow.title;
+      }
+
+      // Also check if native context window indicator is mounted
+      let contextPct = null;
+      const ctxIndicator = document.querySelector('[data-testid="context-usage-indicator"]');
+      if (ctxIndicator && ctxIndicator.textContent) {
+        const m = ctxIndicator.textContent.match(/(\d+)\s*%/);
+        if (m) {
+          contextPct = Number(m[1]);
+        }
+      }
+
+      return {
+        selectedModelLabel: selectedModel && selectedModel.label ? selectedModel.label : null,
+        primaryFraction,
+        primaryResetDate,
+        primaryLabel,
+        rows,
+        contextPct
+      };
+    }
+
+    /**
+     * Builds the `14x14` SVG circular progress ring matching Antigravity's `Pub` component.
+     */
+    function buildQuotaRingSvg(fraction, sizePx) {
+      const sz = sizePx || 14;
+      const r = 5.5;
+      const circum = 2 * Math.PI * r;
+      const clamped = typeof fraction === 'number' ? Math.max(0, Math.min(1, fraction)) : 1;
+      const offset = circum - clamped * circum;
+      const color =
+        typeof fraction !== 'number'
+          ? 'currentColor'
+          : fraction < 0.1
+            ? '#ef4444'
+            : fraction < 0.25
+              ? '#eab308'
+              : '#22c55e';
+
+      return (
+        '<svg aria-hidden="true" width="' +
+        sz +
+        '" height="' +
+        sz +
+        '" viewBox="0 0 16 16" class="shrink-0 -rotate-90">' +
+        '<circle cx="8" cy="8" r="' +
+        r +
+        '" fill="transparent" stroke="currentColor" stroke-opacity="0.25" stroke-width="2"></circle>' +
+        '<circle cx="8" cy="8" r="' +
+        r +
+        '" fill="transparent" stroke="' +
+        color +
+        '" stroke-width="2.2" stroke-dasharray="' +
+        circum.toFixed(2) +
+        '" stroke-dashoffset="' +
+        offset.toFixed(2) +
+        '" stroke-linecap="round"></circle>' +
+        '</svg>'
+      );
+    }
+
+    /**
+     * Renders or updates the floating Usage Limit breakdown popover.
+     */
+    function renderUsagePopover(anchorBtn) {
+      let popover = document.getElementById(USAGE_POPOVER_ID);
+      if (!popover) {
+        popover = document.createElement('div');
+        popover.id = USAGE_POPOVER_ID;
+        popover.addEventListener('mouseenter', () => {
+          if (popoverHoverTimer) {
+            clearTimeout(popoverHoverTimer);
+            popoverHoverTimer = null;
+          }
+        });
+        popover.addEventListener('mouseleave', () => {
+          if (!popoverPinnedOpen) {
+            scheduleHideUsagePopover();
+          }
+        });
+        document.body.appendChild(popover);
+      }
+
+      const summary = collectUsageSummary();
+      let html =
+        '<div class="agy-up-header">' +
+        '<span class="agy-up-title">Usage Limits</span>' +
+        '<button type="button" class="agy-up-refresh" data-action="refresh-quota" title="Refresh usage limits">Refresh</button>' +
+        '</div>';
+
+      if (summary.rows.length > 0) {
+        html += '<div class="agy-up-list">';
+        for (let i = 0; i < summary.rows.length; i++) {
+          const row = summary.rows[i];
+          const pctText = typeof row.fraction === 'number' ? Math.round(row.fraction * 100) + '% left' : 'Active';
+          html +=
+            '<div class="agy-up-row">' +
+            '<div class="agy-up-row-top">' +
+            '<span class="agy-up-row-name">' +
+            row.title +
+            '</span>' +
+            '<span class="agy-up-row-pct">' +
+            pctText +
+            buildQuotaRingSvg(row.fraction, 14) +
+            '</span>' +
+            '</div>' +
+            (row.subtext ? '<div class="agy-up-row-sub">' + row.subtext + '</div>' : '') +
+            '</div>';
+        }
+        html += '</div>';
+      } else if (typeof summary.primaryFraction === 'number') {
+        const pct = Math.round(summary.primaryFraction * 100);
+        const sub = formatResetCountdown(summary.primaryResetDate, true);
+        html +=
+          '<div class="agy-up-list">' +
+          '<div class="agy-up-row">' +
+          '<div class="agy-up-row-top">' +
+          '<span class="agy-up-row-name">' +
+          (summary.selectedModelLabel || 'Current Model') +
+          '</span>' +
+          '<span class="agy-up-row-pct">' +
+          pct +
+          '% left' +
+          buildQuotaRingSvg(summary.primaryFraction, 14) +
+          '</span>' +
+          '</div>' +
+          (sub ? '<div class="agy-up-row-sub">' + sub + '</div>' : '') +
+          '</div>' +
+          '</div>';
+      } else {
+        html +=
+          '<div class="agy-up-empty">' +
+          (summary.selectedModelLabel
+            ? summary.selectedModelLabel + ' (100% quota available)'
+            : '100% quota available') +
+          '</div>';
+      }
+
+      if (summary.contextPct !== null) {
+        html +=
+          '<div class="agy-up-footer">' +
+          '<span>Active thread context window</span>' +
+          '<span class="tabular-nums">' +
+          summary.contextPct +
+          '% used</span>' +
+          '</div>';
+      }
+
+      popover.innerHTML = html;
+      const refreshBtn = popover.querySelector('[data-action="refresh-quota"]');
+      if (refreshBtn) {
+        refreshBtn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          refreshBtn.textContent = 'Refreshing...';
+          fetchQuotaGroups(true).then(() => {
+            renderUsagePopover(anchorBtn);
+          });
+        });
+      }
+
+      if (anchorBtn) {
+        const rect = anchorBtn.getBoundingClientRect();
+        const topPx = Math.round(rect.bottom + 6);
+        const rightPx = Math.max(8, Math.round(window.innerWidth - rect.right));
+        popover.style.top = topPx + 'px';
+        popover.style.right = rightPx + 'px';
+      }
+      popover.setAttribute('data-visible', 'true');
+    }
+
+    function scheduleHideUsagePopover() {
+      if (popoverHoverTimer) clearTimeout(popoverHoverTimer);
+      popoverHoverTimer = setTimeout(() => {
+        const popover = document.getElementById(USAGE_POPOVER_ID);
+        if (popover) {
+          popover.setAttribute('data-visible', 'false');
+        }
+        popoverPinnedOpen = false;
+      }, 220);
+    }
+
+    /**
+     * Updates the text and progress ring inside all mounted `[data-testid="header-usage-limit-pill"]` buttons.
+     */
+    function updateUsageLimitPillUI() {
+      const pills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+      if (pills.length === 0) return;
+
+      const summary = collectUsageSummary();
+      const frac = typeof summary.primaryFraction === 'number' ? summary.primaryFraction : 1;
+      const pct = Math.round(frac * 100);
+      const resetShort = formatResetCountdown(summary.primaryResetDate, false);
+      const labelText = resetShort ? pct + '% \u00b7 ' + resetShort : pct + '% left';
+      const stateSignature = labelText + '|' + (summary.selectedModelLabel || '');
+
+      for (let i = 0; i < pills.length; i++) {
+        const pill = pills[i];
+        if (pill.getAttribute('data-usage-sig') === stateSignature && pill.childElementCount > 0) {
+          continue;
+        }
+        pill.setAttribute('data-usage-sig', stateSignature);
+        pill.setAttribute(
+          'aria-label',
+          'Usage limit: ' + labelText + (summary.selectedModelLabel ? ' (' + summary.selectedModelLabel + ')' : '')
+        );
+        pill.innerHTML =
+          buildQuotaRingSvg(frac, 14) + '<span class="tabular-nums leading-none">' + labelText + '</span>';
+      }
+    }
+
+    /**
+     * Creates a `button[data-testid="header-usage-limit-pill"]` styled flush with `Open IDE` (`h-7`).
+     */
+    function createUsageLimitPill() {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('data-testid', USAGE_PILL_TEST_ID);
+      btn.className =
+        'flex items-center gap-1.5 px-2 h-7 border border-border rounded-md transition-colors text-[12px] whitespace-nowrap hover:bg-secondary text-secondary-foreground hover:text-foreground cursor-pointer select-none outline-none shrink-0';
+      btn.style.webkitAppRegion = 'no-drag';
+
+      btn.addEventListener('mouseenter', () => {
+        if (popoverHoverTimer) {
+          clearTimeout(popoverHoverTimer);
+          popoverHoverTimer = null;
+        }
+        fetchQuotaGroups(false);
+        renderUsagePopover(btn);
+      });
+      btn.addEventListener('mouseleave', () => {
+        if (!popoverPinnedOpen) {
+          scheduleHideUsagePopover();
+        }
+      });
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        popoverPinnedOpen = !popoverPinnedOpen;
+        if (popoverPinnedOpen) {
+          fetchQuotaGroups(true);
+          renderUsagePopover(btn);
+        } else {
+          const popover = document.getElementById(USAGE_POPOVER_ID);
+          if (popover) popover.setAttribute('data-visible', 'false');
+        }
+      });
+
+      return btn;
+    }
+
+    /**
+     * Mounts the always-on Usage Limit pill on the left side of the top-right 3-dot (`...`)
+     * and `Open IDE` toolbar (`[data-testid="pane-titlebar-toolbar"] > div.flex.items-center.gap-1`).
+     */
+    function mountUsageLimitPill() {
+      const toolbars = document.querySelectorAll('[data-testid="pane-titlebar-toolbar"] > div.flex.items-center');
+      if (toolbars.length > 0) {
+        const validParents = new Set();
+        for (let i = 0; i < toolbars.length; i++) {
+          const container = toolbars[i];
+          validParents.add(container);
+          let pill = container.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+          if (!pill) {
+            pill = createUsageLimitPill();
+            container.insertBefore(pill, container.firstChild);
+          } else if (container.firstElementChild !== pill) {
+            container.insertBefore(pill, container.firstChild);
+          }
+        }
+        const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+        for (let i = 0; i < allPills.length; i++) {
+          if (!allPills[i].parentElement || !validParents.has(allPills[i].parentElement)) {
+            allPills[i].remove();
+          }
+        }
+        updateUsageLimitPillUI();
+        return;
+      }
+
+      // Fallback when no conversation thread is open (empty state)
+      const rightCluster = document.querySelector('.agy-shell > div.flex-1 > div.absolute.right-0.top-0.z-50 > div');
+      if (rightCluster) {
+        let pill = rightCluster.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+        if (!pill) {
+          pill = createUsageLimitPill();
+          rightCluster.insertBefore(pill, rightCluster.firstChild);
+        }
+        updateUsageLimitPillUI();
+      }
+    }
+
+    // Close pinned popover when clicking outside
+    document.addEventListener('pointerdown', (e) => {
+      if (!popoverPinnedOpen) return;
+      const popover = document.getElementById(USAGE_POPOVER_ID);
+      const pill = e.target && e.target.closest ? e.target.closest('[data-testid="' + USAGE_PILL_TEST_ID + '"]') : null;
+      if (pill || (popover && popover.contains(e.target))) {
+        return;
+      }
+      popoverPinnedOpen = false;
+      if (popover) {
+        popover.setAttribute('data-visible', 'false');
+      }
+    });
+
+    function runMainWorldPass() {
+      injectOpenInExplorerMenuItem();
+      mountUsageLimitPill();
+    }
+
+    let rafId = null;
+    const obs = new MutationObserver(() => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        runMainWorldPass();
+      });
+    });
+
+    if (document.body) {
+      obs.observe(document.body, { childList: true, subtree: true });
+      runMainWorldPass();
+      setTimeout(() => fetchQuotaGroups(false), 1200);
+      setInterval(() => fetchQuotaGroups(false), 60000);
+    }
+  }
+
+  /**
+   * Injects `initMainWorldBridge` into the renderer's main JavaScript world.
+   */
+  function ensureMainWorldBridgeInjected() {
+    if (mainWorldInjected || !g.document || !g.document.body) {
+      return;
+    }
+    mainWorldInjected = true;
+    const code = '(' + initMainWorldBridge.toString() + ')();';
+    if (webFrame && typeof webFrame.executeJavaScript === 'function') {
+      try {
+        void webFrame.executeJavaScript(code).catch(() => undefined);
+        return;
+      } catch {}
+    }
+    try {
+      const scriptEl = g.document.createElement('script');
+      scriptEl.textContent = code;
+      (g.document.head || g.document.documentElement).appendChild(scriptEl);
+      scriptEl.remove();
+    } catch {}
+  }
+
+  /**
    * Injects the stylesheet into `<head>` that handles:
    * 1. Hiding `[data-testid="sidebar-navigation-items"]` and collapsing surrounding margins.
    * 2. Hiding `[data-testid="title-menu-bar"]` and its 35px wrapper when `data-agy-nav-collapsed="true"`,
@@ -195,7 +1150,7 @@
    *    on the exposed 40px top header bar.
    * 3. Hiding the bottom Settings footer bar in `[role="navigation"][aria-label="Sidebar"]` so the
    *    Conversations list extends all the way to the bottom edge.
-   * 4. Styling our header buttons and native-matched tooltip.
+   * 4. Styling our header buttons, Usage Limit popover, and native-matched tooltip.
    */
   function ensureStylesInjected() {
     const doc = g.document;
@@ -277,7 +1232,8 @@
 
       /* Fallback header button styling */
       button[data-testid="${TOGGLE_TEST_ID}"],
-      button[data-testid="${HEADER_SETTINGS_TEST_ID}"] {
+      button[data-testid="${HEADER_SETTINGS_TEST_ID}"],
+      button[data-testid="header-usage-limit-pill"] {
         -webkit-app-region: no-drag !important;
         position: relative;
       }
@@ -311,6 +1267,112 @@
       #${TOOLTIP_ELEMENT_ID} .agy-tt-kbd {
         color: var(--muted-foreground, #a1a1aa);
         font-size: 11px;
+      }
+
+      /* Floating Usage Limit breakdown popover */
+      #agy-usage-limit-popover {
+        position: fixed;
+        z-index: 99998;
+        width: 264px;
+        opacity: 0;
+        pointer-events: none;
+        transform: translateY(-4px);
+        transition: opacity 130ms ease, transform 130ms ease;
+        background-color: var(--popover, #18181b);
+        color: var(--popover-foreground, #f4f4f5);
+        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+        border-radius: 8px;
+        padding: 8px;
+        font-size: 12px;
+        line-height: 16px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+        user-select: none;
+      }
+      #agy-usage-limit-popover[data-visible="true"] {
+        opacity: 1;
+        pointer-events: auto;
+        transform: translateY(0);
+      }
+      #agy-usage-limit-popover .agy-up-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 2px 4px 6px 4px;
+        border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+        margin-bottom: 6px;
+      }
+      #agy-usage-limit-popover .agy-up-title {
+        font-weight: 600;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      #agy-usage-limit-popover .agy-up-refresh {
+        background: transparent;
+        border: none;
+        color: var(--muted-foreground, #a1a1aa);
+        font-size: 11px;
+        cursor: pointer;
+        padding: 2px 6px;
+        border-radius: 4px;
+      }
+      #agy-usage-limit-popover .agy-up-refresh:hover {
+        background-color: var(--secondary, rgba(255, 255, 255, 0.08));
+        color: var(--foreground, #ffffff);
+      }
+      #agy-usage-limit-popover .agy-up-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        max-height: 240px;
+        overflow-y: auto;
+      }
+      #agy-usage-limit-popover .agy-up-row {
+        padding: 4px 6px;
+        border-radius: 6px;
+        background-color: rgba(255, 255, 255, 0.02);
+      }
+      #agy-usage-limit-popover .agy-up-row-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      #agy-usage-limit-popover .agy-up-row-name {
+        font-weight: 500;
+        color: var(--foreground, #f4f4f5);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #agy-usage-limit-popover .agy-up-row-pct {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-variant-numeric: tabular-nums;
+        color: var(--foreground, #f4f4f5);
+        flex-shrink: 0;
+      }
+      #agy-usage-limit-popover .agy-up-row-sub {
+        margin-top: 2px;
+        font-size: 11px;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      #agy-usage-limit-popover .agy-up-empty {
+        padding: 8px 6px;
+        color: var(--muted-foreground, #a1a1aa);
+        text-align: center;
+      }
+      #agy-usage-limit-popover .agy-up-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-top: 6px;
+        padding: 6px 4px 2px 4px;
+        border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+        font-size: 11px;
+        color: var(--muted-foreground, #a1a1aa);
       }
     `;
     doc.head.appendChild(styleEl);
@@ -654,8 +1716,9 @@
   }
 
   /**
-   * Injects a flush `Changelog` menu option directly below `Version X.Y.Z` (and above
-   * `Check for Updates`) inside the `Antigravity` dropdown in `[data-testid="title-menu-bar"]`.
+   * Injects a flush `Changelog` menu option directly below `Version X.Y.Z` inside the
+   * `Antigravity` dropdown, and enhances the `View` dropdown with a flush `Reload` (`Ctrl+R`)
+   * item plus shortcut labels (`Ctrl++`, `Ctrl+-`, `Ctrl+0`) on `Zoom In`, `Zoom Out`, and `Reset Zoom`.
    */
   function injectChangelogMenuItem() {
     const doc = g.document;
@@ -667,39 +1730,74 @@
     const options = menuBar.querySelectorAll('button[data-testid="title-menu-bar-option"]');
     for (const optBtn of options) {
       const text = optBtn.textContent ? optBtn.textContent.trim() : '';
-      if (!text.startsWith('Version ')) continue;
 
-      const versionRow = optBtn.parentElement;
-      const dropdownMenu = versionRow ? versionRow.parentElement : null;
-      if (!versionRow || !dropdownMenu) continue;
+      // 1. Antigravity menu -> inject Changelog below Version X.Y.Z
+      if (text.startsWith('Version ')) {
+        const versionRow = optBtn.parentElement;
+        const dropdownMenu = versionRow ? versionRow.parentElement : null;
+        if (versionRow && dropdownMenu && !dropdownMenu.querySelector(`button[${ATTR_CHANGELOG_OPTION}="true"]`)) {
+          const siblingInteractiveBtn = Array.from(
+            dropdownMenu.querySelectorAll('button[data-testid="title-menu-bar-option"]')
+          ).find((b) => b !== optBtn && !b.className.includes('pointer-events-none'));
 
-      // Guard so we only inject once per opened dropdown instance.
-      if (dropdownMenu.querySelector(`button[${ATTR_CHANGELOG_OPTION}="true"]`)) {
-        return;
+          const optionClasses = siblingInteractiveBtn
+            ? siblingInteractiveBtn.className
+            : 'w-full px-3 py-1.5 text-left text-sm transition-colors flex justify-between items-center duration-100 select-none outline-none cursor-default hover:bg-secondary';
+
+          const rowDiv = doc.createElement('div');
+          const changelogBtn = doc.createElement('button');
+          changelogBtn.type = 'button';
+          changelogBtn.setAttribute('data-testid', 'title-menu-bar-option');
+          changelogBtn.setAttribute(ATTR_CHANGELOG_OPTION, 'true');
+          changelogBtn.className = optionClasses;
+          changelogBtn.innerHTML = '<span>Changelog</span>';
+          changelogBtn.addEventListener('click', openChangelogFromMenu);
+
+          rowDiv.appendChild(changelogBtn);
+          versionRow.after(rowDiv);
+        }
       }
 
-      // Copy the exact interactive classes from "Check for Updates" if present,
-      // or use Antigravity's exact `Z4` option classes.
-      const siblingInteractiveBtn = Array.from(
-        dropdownMenu.querySelectorAll('button[data-testid="title-menu-bar-option"]')
-      ).find((b) => b !== optBtn && !b.className.includes('pointer-events-none'));
+      // 2. View menu -> add Reload (Ctrl+R) and shortcut hints (Ctrl++, Ctrl+-, Ctrl+0)
+      if (text === 'Zoom In') {
+        const zoomInRow = optBtn.parentElement;
+        const viewDropdown = zoomInRow ? zoomInRow.parentElement : null;
+        if (zoomInRow && viewDropdown && !viewDropdown.getAttribute('data-agy-view-enhanced')) {
+          viewDropdown.setAttribute('data-agy-view-enhanced', 'true');
 
-      const optionClasses = siblingInteractiveBtn
-        ? siblingInteractiveBtn.className
-        : 'w-full px-3 py-1.5 text-left text-sm transition-colors flex justify-between items-center duration-100 select-none outline-none cursor-default hover:bg-secondary';
+          const viewBtns = viewDropdown.querySelectorAll('button[data-testid="title-menu-bar-option"]');
+          for (const vBtn of viewBtns) {
+            const vLabel = vBtn.textContent ? vBtn.textContent.trim() : '';
+            const shortcutMap = {
+              'Zoom In': 'Ctrl++',
+              'Zoom Out': 'Ctrl+-',
+              'Reset Zoom': 'Ctrl+0'
+            };
+            if (shortcutMap[vLabel] && !vBtn.querySelector('.agy-menu-kbd')) {
+              const kbdSpan = doc.createElement('span');
+              kbdSpan.className = 'agy-menu-kbd ml-4 text-xs text-muted-foreground font-sans';
+              kbdSpan.textContent = shortcutMap[vLabel];
+              vBtn.appendChild(kbdSpan);
+            }
+          }
 
-      const rowDiv = doc.createElement('div');
-      const changelogBtn = doc.createElement('button');
-      changelogBtn.type = 'button';
-      changelogBtn.setAttribute('data-testid', 'title-menu-bar-option');
-      changelogBtn.setAttribute(ATTR_CHANGELOG_OPTION, 'true');
-      changelogBtn.className = optionClasses;
-      changelogBtn.innerHTML = '<span>Changelog</span>';
-      changelogBtn.addEventListener('click', openChangelogFromMenu);
-
-      rowDiv.appendChild(changelogBtn);
-      versionRow.after(rowDiv);
-      return;
+          const reloadRow = doc.createElement('div');
+          const reloadBtn = doc.createElement('button');
+          reloadBtn.type = 'button';
+          reloadBtn.setAttribute('data-testid', 'title-menu-bar-option');
+          reloadBtn.setAttribute('data-agy-reload-option', 'true');
+          reloadBtn.className = optBtn.className;
+          reloadBtn.innerHTML =
+            '<span>Reload</span><span class="agy-menu-kbd ml-4 text-xs text-muted-foreground font-sans">Ctrl+R</span>';
+          reloadBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerReloadWindow(false);
+          });
+          reloadRow.appendChild(reloadBtn);
+          viewDropdown.insertBefore(reloadRow, zoomInRow);
+        }
+      }
     }
   }
 
@@ -712,6 +1810,7 @@
     if (!doc || !doc.body) return;
 
     ensureStylesInjected();
+    ensureMainWorldBridgeInjected();
     tagStructuralTargets();
     injectChangelogMenuItem();
 
@@ -752,38 +1851,97 @@
   }
 
   /**
-   * Invokes Antigravity's native `window:reset-zoom` main-process IPC handler (which sets
-   * `win.webContents.setZoomLevel(0)` and persists `zoomLevel: "0"` in `app_storage.json`),
-   * fixing the upstream bug where `View -> Reset Zoom` (`owc`) and `electronNativeFeature.resetZoom`
-   * were left as empty no-op callbacks `() => {}`.
+   * Adjusts or resets the window zoom level by `delta` (`+0.5`, `-0.5`, or `null` for reset to `0`),
+   * applying the change both via `webFrame.setZoomLevel` (so `BaseWindow` + `WebContentsView` `hubWcv`
+   * updates immediately) and via Antigravity's main-process `window:zoom-*` / `storage:update-items`
+   * IPC channels so the zoom level persists across restarts.
    */
-  function triggerResetZoom() {
-    if (ipcRenderer) {
+  function applyZoomChange(delta) {
+    let nextLevel = 0;
+    if (delta === null) {
+      nextLevel = 0;
+    } else if (webFrame && typeof webFrame.getZoomLevel === 'function') {
       try {
-        void ipcRenderer.invoke('window:reset-zoom').catch(() => undefined);
-      } catch {}
+        nextLevel = Math.max(-5, Math.min(5, Math.round((webFrame.getZoomLevel() + delta) * 100) / 100));
+      } catch {
+        nextLevel = delta;
+      }
     }
+
     if (webFrame && typeof webFrame.setZoomLevel === 'function') {
       try {
-        webFrame.setZoomLevel(0);
+        webFrame.setZoomLevel(nextLevel);
       } catch {}
     }
+
+    if (ipcRenderer) {
+      const channel = delta === null ? 'window:reset-zoom' : delta > 0 ? 'window:zoom-in' : 'window:zoom-out';
+      try {
+        void ipcRenderer.invoke(channel).catch(() => undefined);
+      } catch {}
+      try {
+        void ipcRenderer.invoke('storage:update-items', { zoomLevel: String(nextLevel) }).catch(() => undefined);
+      } catch {}
+    }
+  }
+
+  function triggerZoomIn() {
+    applyZoomChange(0.5);
+  }
+
+  function triggerZoomOut() {
+    applyZoomChange(-0.5);
+  }
+
+  function triggerResetZoom() {
+    applyZoomChange(null);
+  }
+
+  /**
+   * Reloads the Antigravity window (`Ctrl+R`, `Ctrl+Shift+R`, `F5`, or `View -> Reload`).
+   */
+  function triggerReloadWindow(ignoreCache) {
+    if (ipcRenderer) {
+      try {
+        void ipcRenderer
+          .invoke('agy-sidebar-toggle:reload-window', { ignoreCache: Boolean(ignoreCache) })
+          .catch(() => {
+            try {
+              g.location.reload();
+            } catch {}
+          });
+        return;
+      } catch {}
+    }
+    try {
+      g.location.reload();
+    } catch {}
   }
 
   /**
    * Registers:
    * 1. `Ctrl+Alt+M` (`Cmd+Option+M` on macOS) to toggle both the top menu bar and the 3-item sidebar menu.
-   * 2. `Ctrl+0` / `Ctrl+Numpad0` to reset window zoom level to 0 (100%).
-   * 3. A capture-phase click listener for `View -> Reset Zoom` (`button[data-testid="title-menu-bar-option"]`)
-   *    so clicking `Reset Zoom` invokes `window:reset-zoom` while allowing React to close the menu dropdown.
+   * 2. `Ctrl++` / `Ctrl+=` / `Ctrl+NumpadAdd` to Zoom In (`+0.5`).
+   * 3. `Ctrl+-` / `Ctrl+_` / `Ctrl+NumpadSubtract` to Zoom Out (`-0.5`).
+   * 4. `Ctrl+0` / `Ctrl+Numpad0` to Reset Zoom (`0`).
+   * 5. `Ctrl+R` / `Ctrl+Shift+R` / `F5` to Reload the window.
+   * 6. Capture-phase click listeners for `View -> Zoom In`, `View -> Zoom Out`, and `View -> Reset Zoom`.
    */
   function registerKeyboardShortcut() {
     g.addEventListener(
       'keydown',
       (e) => {
+        if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          triggerReloadWindow(e.shiftKey);
+          return;
+        }
+
         const isCmdOrCtrl = e.ctrlKey || e.metaKey;
         if (!isCmdOrCtrl) return;
 
+        // Ctrl+Alt+M: toggle top bar and sidebar navigation items
         if (e.altKey && !e.shiftKey && e.key && e.key.toLowerCase() === SHORTCUT_KEY) {
           e.preventDefault();
           e.stopPropagation();
@@ -791,7 +1949,51 @@
           return;
         }
 
-        if (!e.altKey && !e.shiftKey && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')) {
+        if (e.altKey) return;
+
+        // Ctrl+R / Ctrl+Shift+R: reload window (unless typing inside an active xterm terminal)
+        if (e.key && e.key.toLowerCase() === 'r') {
+          const activeEl = g.document && g.document.activeElement;
+          const inXterm =
+            activeEl &&
+            typeof activeEl.closest === 'function' &&
+            activeEl.closest('.xterm, .xterm-helper-textarea');
+          if (!inXterm || e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerReloadWindow(e.shiftKey);
+            return;
+          }
+        }
+
+        // Ctrl++ / Ctrl+= / Ctrl+NumpadAdd: Zoom In
+        if (
+          e.key === '+' ||
+          e.key === '=' ||
+          e.code === 'Equal' ||
+          e.code === 'NumpadAdd'
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          triggerZoomIn();
+          return;
+        }
+
+        // Ctrl+- / Ctrl+_ / Ctrl+NumpadSubtract: Zoom Out
+        if (
+          e.key === '-' ||
+          e.key === '_' ||
+          e.code === 'Minus' ||
+          e.code === 'NumpadSubtract'
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          triggerZoomOut();
+          return;
+        }
+
+        // Ctrl+0 / Ctrl+Numpad0: Reset Zoom
+        if (!e.shiftKey && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')) {
           e.preventDefault();
           e.stopPropagation();
           triggerResetZoom();
@@ -803,11 +2005,17 @@
     g.addEventListener(
       'click',
       (e) => {
-        const target = e.target;
-        if (!target || typeof target.closest !== 'function') return;
-        const menuOption = target.closest('button[data-testid="title-menu-bar-option"]');
-        if (menuOption && menuOption.textContent && menuOption.textContent.trim() === 'Reset Zoom') {
+        const target = e.target && typeof e.target.closest === 'function'
+          ? e.target.closest('button[data-testid="title-menu-bar-option"]')
+          : null;
+        if (!target || !target.textContent) return;
+        const txt = target.textContent.trim();
+        if (txt.startsWith('Reset Zoom')) {
           triggerResetZoom();
+        } else if (txt.startsWith('Zoom In')) {
+          triggerZoomIn();
+        } else if (txt.startsWith('Zoom Out')) {
+          triggerZoomOut();
         }
       },
       true
@@ -815,15 +2023,16 @@
   }
 
   /**
-   * Bootstraps the DOM observer and initial state synchronization.
+   * Sets up the DOM observer and initial state synchronization.
    */
   function initSidebarToggleMod() {
     if (g.document?.documentElement) {
       g.document.documentElement.setAttribute(ATTR_COLLAPSED, String(isCollapsed));
     }
 
-    syncWithMainProcessStorage();
+    registerOpenFolderBridgeListener();
     registerKeyboardShortcut();
+    syncWithMainProcessStorage();
 
     let rafPending = false;
     const scheduleMount = () => {
@@ -835,27 +2044,30 @@
       });
     };
 
-    const startObserver = () => {
+    const startObserving = () => {
+      ensureStylesInjected();
       mountHeaderButtons();
-      const target = g.document.getElementById('root') || g.document.body || g.document.documentElement;
-      if (target && typeof g.MutationObserver === 'function') {
-        const observer = new g.MutationObserver(() => {
-          // Run injectChangelogMenuItem synchronously in the MutationObserver microtask
-          // so the Changelog row is present before the browser paints the opened dropdown.
-          injectChangelogMenuItem();
-          scheduleMount();
-        });
-        observer.observe(target, { childList: true, subtree: true });
-      }
+
+      const targetRoot = g.document.getElementById('root') || g.document.body || g.document.documentElement;
+      if (!targetRoot) return;
+
+      const observer = new g.MutationObserver(scheduleMount);
+      observer.observe(targetRoot, {
+        childList: true,
+        subtree: true
+      });
     };
 
     if (g.document.readyState === 'loading') {
-      g.document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+      g.document.addEventListener('DOMContentLoaded', startObserving, { once: true });
     } else {
-      startObserver();
+      startObserving();
     }
-    g.addEventListener('load', scheduleMount, { once: true });
   }
 
-  initSidebarToggleMod();
+  try {
+    initSidebarToggleMod();
+  } catch (err) {
+    console.error('[agy-sidebar-toggle] Preload initialization error:', err);
+  }
 })();
