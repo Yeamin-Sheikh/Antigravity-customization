@@ -1,6 +1,6 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.8.2-blue)
+![Version](https://img.shields.io/badge/version-1.8.3-blue)
 ![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.0%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
@@ -107,7 +107,7 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.8.2"` | Semantic version of the patch payload. |
+| `version` | `string` | `"1.8.3"` | Semantic version of the patch payload. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
@@ -141,6 +141,7 @@ When Antigravity Desktop installs an update, the installer replaces `resources/a
 
 | Version | Highlights |
 | :--- | :--- |
+| `1.8.3` | Restored the other 2 model quota buckets (Claude / other non-Gemini 5-hour and weekly limits) inside the `#agy-usage-limit-popover` hover/click breakdown popover while keeping the top-right `[data-testid="header-usage-limit-pill"]` strictly locked to Gemini's 5-hour and 7-day limits, and widened `#agy-usage-limit-popover` to `300px` so row titles fit without ellipsis truncation. |
 | `1.8.2` | Fixed `View in File Explorer` click activation across Electron's `contextIsolation: true` boundary (using DOM attributes, `postMessage`, and capture-phase click listeners instead of `CustomEvent.detail`) and added native Base UI `data-highlighted` / focus hover transitions. |
 | `1.8.1` | Filtered the top-right `[data-testid="header-usage-limit-pill"]` indicator strictly to Gemini's 5-hour and 7-day (weekly) quota buckets, excluding Claude and other non-Gemini model buckets. |
 | `1.8.0` | Added the weekly usage limit alongside the 5-hour usage limit inside the top-right `[data-testid="header-usage-limit-pill"]` indicator, and fixed the top-right `[data-testid="pane-titlebar-toolbar"]` padding when the 35px top menu bar is collapsed on the New Conversation / Home screen so Windows' native `- [] X` overlay buttons never overlap the Usage Limit pill or `Open IDE` button. |

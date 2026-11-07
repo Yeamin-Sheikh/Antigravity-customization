@@ -855,8 +855,8 @@
     }
 
     /**
-     * Collects Gemini 5-hour and 7-day (weekly) quota summaries from `quotaGroupsCache`
-     * (with fallback to Gemini entries in `modelSelectorContext`), excluding Claude and other models.
+     * Collects Gemini 5-hour and 7-day (weekly) quota summaries for the top-bar pill
+     * while retaining all 4 quota buckets (Gemini + Claude/other models) in `rows` for the hover popover.
      */
     function collectUsageSummary() {
       let selectedModel = null;
@@ -900,11 +900,6 @@
           const grpIsGemini = isGeminiText(grpText);
           const grpIsNonGemini = isNonGeminiText(grpText);
 
-          // Skip groups that belong to Claude or other non-Gemini models
-          if (grpIsNonGemini && !grpIsGemini) {
-            continue;
-          }
-
           const rawBuckets = Array.isArray(grp.buckets) ? grp.buckets : [];
           const validBuckets = [];
           for (let j = 0; j < rawBuckets.length; j++) {
@@ -913,11 +908,11 @@
             const bText = String(
               (b.displayName || '') + ' ' + (b.bucketId || '') + ' ' + (b.description || '')
             ).toLowerCase();
-            // Strictly exclude Claude and other non-Gemini model buckets
-            if (isNonGeminiText(bText)) continue;
+            const isNonGeminiBucket = (grpIsNonGemini && !grpIsGemini) || isNonGeminiText(bText);
             validBuckets.push({
               bucket: b,
-              isExplicitGemini: grpIsGemini || isGeminiText(bText)
+              isNonGeminiBucket,
+              isExplicitGemini: !isNonGeminiBucket && (grpIsGemini || isGeminiText(bText))
             });
           }
 
@@ -925,6 +920,7 @@
 
           for (let j = 0; j < validBuckets.length; j++) {
             const b = validBuckets[j].bucket;
+            const isNonGeminiBucket = validBuckets[j].isNonGeminiBucket;
             const isExplicitGemini = validBuckets[j].isExplicitGemini;
             const frac =
               b && b.remaining && b.remaining.case === 'remainingFraction' && typeof b.remaining.value === 'number'
@@ -969,7 +965,7 @@
               isExplicitWeekly ||
               (!isExplicitFiveHour &&
                 (Boolean(rDate && rDate.getTime() - Date.now() > 6 * 3600 * 1000) ||
-                  (isExplicitGemini && validBuckets.length === 2 && j === 1)));
+                  (validBuckets.length === 2 && j === 1)));
 
             const matchesPreferredTier =
               isExplicitGemini &&
@@ -988,10 +984,12 @@
               resetDate: rDate,
               isWeekly: isWeeklyBucket,
               isExplicitGemini,
+              isNonGeminiBucket,
               subtext: formatResetCountdown(rDate, true) || b.description || ''
             });
 
-            if (frac !== null) {
+            // Top-bar pill only tracks Gemini 5-hour and 7-day buckets
+            if (!isNonGeminiBucket && frac !== null) {
               if (isWeeklyBucket) {
                 if (matchesPreferredTier && weeklyFraction === null) {
                   weeklyFraction = frac;
@@ -1003,7 +1001,7 @@
                   fallbackWeeklyResetDate = rDate;
                   fallbackWeeklyLabel = title;
                   fallbackWeeklyIsExplicit = true;
-                } else if (!isExplicitGemini && fallbackWeeklyFraction === null) {
+                } else if (!isExplicitGemini && !fallbackWeeklyIsExplicit && fallbackWeeklyFraction === null) {
                   fallbackWeeklyFraction = frac;
                   fallbackWeeklyResetDate = rDate;
                   fallbackWeeklyLabel = title;
@@ -1019,7 +1017,7 @@
                   fallbackPrimaryResetDate = rDate;
                   fallbackPrimaryLabel = title;
                   fallbackPrimaryIsExplicit = true;
-                } else if (!isExplicitGemini && fallbackPrimaryFraction === null) {
+                } else if (!isExplicitGemini && !fallbackPrimaryIsExplicit && fallbackPrimaryFraction === null) {
                   fallbackPrimaryFraction = frac;
                   fallbackPrimaryResetDate = rDate;
                   fallbackPrimaryLabel = title;
@@ -1059,18 +1057,20 @@
         for (let i = 0; i < modelOptions.length; i++) {
           const m = modelOptions[i];
           if (!m || !m.label || seenLabels.has(m.label)) continue;
-          if (!isGeminiText(m.label) || isNonGeminiText(m.label)) continue;
           if (m.quotaInfo && typeof m.quotaInfo.remainingFraction === 'number') {
             seenLabels.add(m.label);
             const rDate = parseResetDate(m.quotaInfo.resetTime);
+            const mIsGemini = isGeminiText(m.label) && !isNonGeminiText(m.label);
             rows.push({
               title: m.label,
               fraction: m.quotaInfo.remainingFraction,
               resetDate: rDate,
               isWeekly: false,
+              isExplicitGemini: mIsGemini,
+              isNonGeminiBucket: !mIsGemini,
               subtext: formatResetCountdown(rDate, true)
             });
-            if (primaryFraction === null) {
+            if (mIsGemini && primaryFraction === null) {
               primaryFraction = m.quotaInfo.remainingFraction;
               primaryResetDate = rDate;
               primaryLabel = m.label;
@@ -1078,6 +1078,14 @@
           }
         }
       }
+
+      // Order Gemini rows first in the hover popover, followed by the other 2 model rows
+      rows.sort((a, b) => {
+        if (Boolean(a.isExplicitGemini) !== Boolean(b.isExplicitGemini)) {
+          return a.isExplicitGemini ? -1 : 1;
+        }
+        return 0;
+      });
 
       // Also check if native context window indicator is mounted
       let contextPct = null;
@@ -1089,10 +1097,6 @@
         }
       }
 
-      const filteredRows = rows.some((r) => r.isExplicitGemini)
-        ? rows.filter((r) => r.isExplicitGemini || (r.isWeekly && !fallbackWeeklyIsExplicit && weeklyFraction !== null))
-        : rows;
-
       return {
         selectedModelLabel: selectedIsGemini ? selectedModel.label : primaryLabel,
         primaryFraction,
@@ -1101,7 +1105,7 @@
         weeklyFraction,
         weeklyResetDate,
         weeklyLabel,
-        rows: filteredRows,
+        rows,
         contextPct
       };
     }
@@ -1884,7 +1888,7 @@
       #agy-usage-limit-popover {
         position: fixed;
         z-index: 99998;
-        width: 264px;
+        width: 300px;
         opacity: 0;
         pointer-events: none;
         transform: translateY(-4px);
