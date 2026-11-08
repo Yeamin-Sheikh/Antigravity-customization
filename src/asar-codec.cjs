@@ -214,8 +214,17 @@ function repackAsar(originalBytes, { preloadAppendix, mainAppendix, marker, targ
         let fullPreloadStr = `${cleanPreload}\n\n${marker}\n${preloadAppendix}\n`;
         if (typeof targetPreloadSize === 'number' && targetPreloadSize > 0) {
           if (Buffer.byteLength(fullPreloadStr, 'utf8') > targetPreloadSize) {
-            const compactedAppendix = preloadAppendix.replace(/\n[ ]{2,}/g, '\n ');
+            let compactedAppendix = preloadAppendix.replace(/\n[ ]{2,}/g, '\n ');
             fullPreloadStr = `${cleanPreload}\n\n${marker}\n${compactedAppendix}\n`;
+            if (Buffer.byteLength(fullPreloadStr, 'utf8') > targetPreloadSize) {
+              compactedAppendix = preloadAppendix
+                .replace(/\/\*[\s\S]*?\*\//g, '')
+                .replace(/^\s*\/\/.*$/gm, '')
+                .replace(/\n[ \t]+/g, '\n')
+                .replace(/\n{2,}/g, '\n')
+                .trim();
+              fullPreloadStr = `${cleanPreload}\n\n${marker}\n${compactedAppendix}\n`;
+            }
           }
           const curByteLen = Buffer.byteLength(fullPreloadStr, 'utf8');
           if (curByteLen < targetPreloadSize) {

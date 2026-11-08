@@ -230,7 +230,7 @@ function runInstall(paths, config) {
     try {
       const currentEntries = Object.fromEntries(collectFileEntries(parseAsar(currentBytes).header));
       if (currentEntries['dist/preload.js']?.size) {
-        targetPreloadSize = currentEntries['dist/preload.js'].size;
+        targetPreloadSize = Math.min(currentEntries['dist/preload.js'].size, 106645);
       }
     } catch {}
     if (fs.existsSync(paths.backup)) {
