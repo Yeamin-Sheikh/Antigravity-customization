@@ -1574,11 +1574,164 @@
     }
 
     /**
-     * Synchronizes the one-click Voice Agent switch buttons:
-     * 1. Inside `.agy-composer-footer` (`[data-testid="agy-voice-switch-here-button"]`) in the exact
-     *    slot where `[data-testid="voice-live-pill"]` sits when no other thread holds the voice session.
-     * 2. Inside the floating bottom-right voice dock (`[data-testid="agy-voice-dock-switch-here"]`)
-     *    right beside `[data-testid="voice-dock-mute"]` and `[data-testid="voice-dock-end"]`.
+     * Updates the React state (`G`) and internal position refs (`I.current`, `J.current`) of
+     * Antigravity's `jJc` floating `[data-testid="voice-dock"]` component so repositioning
+     * persists across ResizeObserver ticks and pointer drags without jumping.
+     */
+    function updateVoiceDockReactPosition(voiceDock, nextPos) {
+      voiceDock.style.bottom = nextPos.bottom + 'px';
+      if (typeof nextPos.left === 'number' && !Number.isNaN(nextPos.left)) {
+        voiceDock.style.left = nextPos.left + 'px';
+        voiceDock.style.right = '';
+      }
+      const fiberKey = Object.keys(voiceDock).find(
+        (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+      );
+      if (!fiberKey) return;
+
+      let fiber = voiceDock[fiberKey];
+      let depth = 0;
+      while (fiber && depth < 15) {
+        let hook = fiber.memoizedState;
+        while (hook) {
+          const st = hook.memoizedState;
+          if (
+            st &&
+            typeof st === 'object' &&
+            typeof st.left === 'number' &&
+            typeof st.bottom === 'number' &&
+            hook.queue &&
+            typeof hook.queue.dispatch === 'function'
+          ) {
+            // `hook` is `[G, H] = useState(B)` in `jJc`; `hook.next` is `I = useRef(G)` and `hook.next.next` is `J = useRef(B)`
+            if (hook.next && hook.next.memoizedState && typeof hook.next.memoizedState === 'object' && 'current' in hook.next.memoizedState) {
+              hook.next.memoizedState.current = nextPos;
+              if (
+                hook.next.next &&
+                hook.next.next.memoizedState &&
+                typeof hook.next.next.memoizedState === 'object' &&
+                'current' in hook.next.next.memoizedState
+              ) {
+                hook.next.next.memoizedState.current = nextPos;
+              }
+            }
+            hook.queue.dispatch(nextPos);
+            return;
+          }
+          hook = hook.next;
+        }
+        fiber = fiber.return;
+        depth++;
+      }
+    }
+
+    let observedComposerBox = null;
+    let composerResizeObserver = null;
+
+    /**
+     * Lifts the floating `[data-testid="voice-dock"]` cleanly above the conversation composer
+     * card (`#antigravity.agentSidePanelInputBox`) whenever its bottom-right default position
+     * would collide with `.agy-composer-footer` (`Turbo` and the Voice Agent button).
+     */
+    function repositionVoiceDockAboveComposer(dockEndBtn) {
+      const voiceDock = dockEndBtn ? dockEndBtn.closest('[data-testid="voice-dock"]') : document.querySelector('[data-testid="voice-dock"]');
+      if (!voiceDock || voiceDock.classList.contains('cursor-grabbing')) {
+        return;
+      }
+
+      if (voiceDock.getAttribute('data-agy-dock-drag-bound') !== 'true') {
+        voiceDock.setAttribute('data-agy-dock-drag-bound', 'true');
+        voiceDock.addEventListener(
+          'pointerdown',
+          (e) => {
+            if (e.button !== 0) return;
+            const startX = e.clientX;
+            const startY = e.clientY;
+            const onMove = (moveEvt) => {
+              if (Math.hypot(moveEvt.clientX - startX, moveEvt.clientY - startY) >= 4) {
+                voiceDock.removeAttribute('data-agy-auto-lifted');
+                window.removeEventListener('pointermove', onMove, true);
+              }
+            };
+            const onUp = () => {
+              window.removeEventListener('pointermove', onMove, true);
+              window.removeEventListener('pointerup', onUp, true);
+              window.removeEventListener('pointercancel', onUp, true);
+              requestAnimationFrame(() => repositionVoiceDockAboveComposer(null));
+            };
+            window.addEventListener('pointermove', onMove, true);
+            window.addEventListener('pointerup', onUp, true);
+            window.addEventListener('pointercancel', onUp, true);
+          },
+          true
+        );
+      }
+
+      const composerBox =
+        document.getElementById('antigravity.agentSidePanelInputBox') ||
+        document.querySelector('[data-testid="agent-input-box"]');
+      if (!composerBox) return;
+
+      if (typeof ResizeObserver === 'function' && observedComposerBox !== composerBox) {
+        if (!composerResizeObserver) {
+          composerResizeObserver = new ResizeObserver(() => {
+            repositionVoiceDockAboveComposer(null);
+          });
+        } else if (observedComposerBox) {
+          try {
+            composerResizeObserver.unobserve(observedComposerBox);
+          } catch {}
+        }
+        observedComposerBox = composerBox;
+        try {
+          composerResizeObserver.observe(composerBox);
+        } catch {}
+      }
+
+      const composerRect = composerBox.getBoundingClientRect();
+      const dockRect = voiceDock.getBoundingClientRect();
+      if (composerRect.width <= 0 || composerRect.height <= 0 || dockRect.width <= 0 || dockRect.height <= 0) {
+        return;
+      }
+
+      const horizontalOverlap =
+        dockRect.right > composerRect.left + 4 && dockRect.left < composerRect.right - 4;
+      if (!horizontalOverlap) {
+        voiceDock.removeAttribute('data-agy-auto-lifted');
+        return;
+      }
+
+      const verticalCollision =
+        dockRect.bottom > composerRect.top - 8 && dockRect.top < composerRect.bottom + 8;
+      const isAutoLifted = voiceDock.getAttribute('data-agy-auto-lifted') === 'true';
+
+      if (verticalCollision || isAutoLifted) {
+        const maxBottom = Math.max(16, window.innerHeight - Math.round(dockRect.height) - 12);
+        const targetBottom = Math.max(
+          16,
+          Math.min(Math.round(window.innerHeight - composerRect.top + 10), maxBottom)
+        );
+        const currentLeft = Math.round(parseFloat(voiceDock.style.left) || dockRect.left);
+        const currentBottom = Math.round(
+          parseFloat(voiceDock.style.bottom) || window.innerHeight - dockRect.bottom
+        );
+
+        voiceDock.setAttribute('data-agy-auto-lifted', 'true');
+        if (Math.abs(currentBottom - targetBottom) > 2) {
+          updateVoiceDockReactPosition(voiceDock, {
+            left: currentLeft,
+            bottom: targetBottom
+          });
+        }
+      }
+    }
+
+    /**
+     * Synchronizes the one-click Voice Agent switch button inside `.agy-composer-footer`
+     * (`[data-testid="agy-voice-switch-here-button"]`) in the exact native Voice Agent slot,
+     * removes any redundant duplicate switch button from `[data-testid="voice-dock"]` when
+     * the composer footer is present, and lifts `[data-testid="voice-dock"]` above the
+     * composer card so they never collide.
      */
     function syncVoiceAgentSwitchButtons() {
       const dockEndBtn = document.querySelector('[data-testid="voice-dock-end"]');
@@ -1680,26 +1833,14 @@
         }
       }
 
-      // 2. Also mount `[data-testid="agy-voice-dock-switch-here"]` inside the floating bottom-right
-      //    voice dock pill right before `[data-testid="voice-dock-end"]` for quick switching.
-      const dockPill = dockEndBtn.parentElement;
-      if (dockPill && !dockPill.querySelector('[data-testid="' + VOICE_DOCK_SWITCH_TEST_ID + '"]')) {
-        const dockSwitchBtn = document.createElement('button');
-        dockSwitchBtn.type = 'button';
-        dockSwitchBtn.setAttribute('data-testid', VOICE_DOCK_SWITCH_TEST_ID);
-        dockSwitchBtn.setAttribute('aria-label', 'Switch Voice Agent to current conversation');
-        dockSwitchBtn.title = 'Switch Voice Agent to this conversation';
-        dockSwitchBtn.className =
-          'h-8 w-8 rounded-full bg-foreground text-background hover:opacity-85 flex items-center justify-center cursor-pointer select-none outline-none transition-colors duration-150 ease-expo-out focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-card';
-        dockSwitchBtn.innerHTML = buildVoiceAgentIconSvg();
-        dockSwitchBtn.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          const activeFooter = document.querySelector('.agy-composer-footer');
-          switchVoiceAgentToCurrentThread(activeFooter);
-        });
-        dockPill.insertBefore(dockSwitchBtn, dockEndBtn);
+      // 2. Keep `[data-testid="voice-dock"]` compact without a duplicate white switch button
+      //    whenever `.agy-composer-footer` is present on screen, and lift the floating dock
+      //    cleanly above the composer card so it never covers `Turbo` or the composer footer.
+      const existingDockBtns = document.querySelectorAll('[data-testid="' + VOICE_DOCK_SWITCH_TEST_ID + '"]');
+      for (let i = 0; i < existingDockBtns.length; i++) {
+        existingDockBtns[i].remove();
       }
+      repositionVoiceDockAboveComposer(dockEndBtn);
     }
 
     function runMainWorldPass() {
@@ -1723,6 +1864,9 @@
         subtree: true,
         attributes: true,
         attributeFilter: ['disabled']
+      });
+      window.addEventListener('resize', () => {
+        requestAnimationFrame(() => repositionVoiceDockAboveComposer(null));
       });
       runMainWorldPass();
       setTimeout(() => fetchQuotaGroups(false), 1200);
