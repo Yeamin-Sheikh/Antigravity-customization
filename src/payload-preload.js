@@ -1784,6 +1784,60 @@
     }
 
     /**
+     * Checks whether a `.agy-composer-footer` belongs to a Cloud conversation (or a conversation
+     * where `conversationCapabilities.voice === false` or `cascadeId` is not a local UUID).
+     */
+    function isFooterInCloudConversation(footerEl) {
+      if (!footerEl) return false;
+      let curr = getReactFiber(footerEl);
+      let depth = 0;
+      let foundCascadeId = null;
+      while (curr && depth < 45) {
+        const props = curr.memoizedProps;
+        if (props && typeof props === 'object') {
+          if (props.isCloudProject === true) {
+            return true;
+          }
+          if (
+            props.conversationCapabilities &&
+            typeof props.conversationCapabilities === 'object' &&
+            props.conversationCapabilities.voice === false
+          ) {
+            return true;
+          }
+          if (!foundCascadeId && typeof props.cascadeId === 'string' && props.cascadeId) {
+            foundCascadeId = props.cascadeId;
+          }
+          if (!foundCascadeId && typeof props.conversationId === 'string' && props.conversationId) {
+            foundCascadeId = props.conversationId;
+          }
+        }
+        curr = curr.return;
+        depth++;
+      }
+
+      if (foundCascadeId) {
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(foundCascadeId)) {
+          return true;
+        }
+        if (cachedReduxStore && typeof cachedReduxStore.getState === 'function') {
+          try {
+            const st = cachedReduxStore.getState();
+            const sum =
+              st &&
+              st.trajectorySummaries &&
+              st.trajectorySummaries.summaries &&
+              st.trajectorySummaries.summaries[foundCascadeId];
+            if (sum && sum.cloud === true) {
+              return true;
+            }
+          } catch {}
+        }
+      }
+      return false;
+    }
+
+    /**
      * Synchronizes the one-click Voice Agent switch button inside `.agy-composer-footer`
      * (`[data-testid="agy-voice-switch-here-button"]`) in the exact native Voice Agent slot,
      * removes any redundant duplicate switch button from `[data-testid="voice-dock"]` when
@@ -1791,6 +1845,22 @@
      * composer card so they never collide.
      */
     function syncVoiceAgentSwitchButtons() {
+      const footers = document.querySelectorAll('.agy-composer-footer');
+      for (let i = 0; i < footers.length; i++) {
+        const f = footers[i];
+        const nativePill = f.querySelector('[data-testid="voice-live-pill"]');
+        if (nativePill) {
+          const pillWrap = nativePill.parentElement || nativePill;
+          if (isFooterInCloudConversation(f)) {
+            if (pillWrap.style.display !== 'none') {
+              pillWrap.style.display = 'none';
+            }
+          } else if (pillWrap.style.display === 'none') {
+            pillWrap.style.display = '';
+          }
+        }
+      }
+
       const dockEndBtn = document.querySelector('[data-testid="voice-dock-end"]');
 
       if (!dockEndBtn) {
@@ -1807,13 +1877,13 @@
         return;
       }
 
-      // 1. Mount `[data-testid="agy-voice-switch-here-button"]` inside each visible `.agy-composer-footer`
+      // 1. Mount `[data-testid="agy-voice-switch-here-button"]` inside each visible local `.agy-composer-footer`
       //    that lacks a native `[data-testid="voice-live-pill"]`.
-      const footers = document.querySelectorAll('.agy-composer-footer');
       for (let i = 0; i < footers.length; i++) {
         const footer = footers[i];
+        const isCloud = isFooterInCloudConversation(footer);
         const hasNativeVoicePill = Boolean(footer.querySelector('[data-testid="voice-live-pill"]'));
-        if (hasNativeVoicePill) {
+        if (isCloud || hasNativeVoicePill) {
           const existing = footer.querySelector('[data-testid="' + VOICE_SWITCH_BTN_TEST_ID + '"]');
           if (existing) {
             const wrap = existing.closest('[data-agy-voice-switch-wrapper="true"]') || existing;
@@ -2064,10 +2134,10 @@
           'markdown-table-v2': true
         };
         let changed = false;
-        // Disable `enable-voice-remote` because `language_server.exe` blocks remote voice in
+        // Force `enable-voice-remote: false` because `language_server.exe` blocks remote voice in
         // `(*Server).isVoiceAllowedIn` (`0x30d6160`) and rejects slash-delimited Cloud conversation IDs
-        // against `^[A-Za-z0-9_-]+$` in `voice.init` (`0x2c20fc0`).
-        if (current['enable-voice-remote'] === true) {
+        // against `^[A-Za-z0-9_-]+$` in `voice.init` (`0x2c20fc0`), while Mendel enables it by default.
+        if (current['enable-voice-remote'] !== false) {
           current['enable-voice-remote'] = false;
           changed = true;
         }
@@ -4474,7 +4544,7 @@
           } catch {}
         }
         let changed = false;
-        if (current['enable-voice-remote'] === true) {
+        if (current['enable-voice-remote'] !== false) {
           current['enable-voice-remote'] = false;
           changed = true;
         }
