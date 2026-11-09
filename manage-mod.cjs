@@ -42,7 +42,9 @@ function loadPayloadsWithConfig(config) {
     shortcutKey: config.shortcutKey,
     changelogUrl: config.changelogUrl,
     preferencesFileName: config.preferencesFileName,
-    storageKey: config.storageKey
+    storageKey: config.storageKey,
+    marker: config.marker,
+    modRootDir: ROOT_DIR
   })};\n`;
   return {
     preloadPayload: configBanner + fs.readFileSync(PRELOAD_PAYLOAD_PATH, 'utf8'),

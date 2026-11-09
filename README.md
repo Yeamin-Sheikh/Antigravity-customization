@@ -1,6 +1,6 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.8.5-blue)
+![Version](https://img.shields.io/badge/version-1.8.6-blue)
 ![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.0%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
@@ -22,6 +22,7 @@ Zero-dependency Electron ASAR binary patcher and UI customization suite for Goog
 | Full Zoom and Reload shortcuts | `window:zoom-*` / `agy-sidebar-toggle:reload-window` | `Ctrl++`, `Ctrl+-`, `Ctrl+0`, `Ctrl+R` | Restores `Ctrl++` / `Ctrl+=` (`Zoom In`), `Ctrl+-` (`Zoom Out`), `Ctrl+0` (`Reset Zoom`), and `Ctrl+R` / `Ctrl+Shift+R` / `F5` (`Reload`), and adds `Reload` plus shortcut labels inside the `View` menu. |
 | Side-panel layout fix | `[data-side-panel-focus-scope="true"] > div[data-active-tab-id]` | None | Scopes window-control right padding strictly to the outer side-panel tab header so inner tab content wrappers (`VHc`) never render a blank 222px right column. |
 | Changelog menu item | `[data-testid="title-menu-bar-option"]` | None | Injects a flush `Changelog` button directly below `Version 2.29.0` inside the `Antigravity` top-bar dropdown menu that opens `https://antigravity.google/docs/changelog` via `shell:open-external`. |
+| Day-1 updater rollout & auto-repatch | `x-user-staging-id` / `before-quit-for-update` | None | Pins `%APPDATA%\Antigravity\.updaterId` and `autoUpdater.requestHeaders` to Cohort #1 (`0.000000023%` rollout bucket) so staged updates (such as 10% rollouts) arrive immediately on day 1, and spawns a background re-patcher when installing updates so customizations persist across app upgrades. |
 
 ---
 

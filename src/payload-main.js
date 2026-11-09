@@ -166,6 +166,84 @@
       }
     });
 
+    // Ensure the updater staging ID is pinned to Cohort #1 (0.000000023% rollout bucket)
+    // so Google's staged rollout server (`antigravity-hub-auto-updater`) always serves
+    // newly published releases immediately instead of holding them back for 2-3 days.
+    const COHORT_ONE_UPDATER_ID = '00000000-0000-5000-8000-000000000001';
+    try {
+      const updaterIdFile = path.join(app.getPath('userData'), '.updaterId');
+      let currentUpdaterId = '';
+      if (fs.existsSync(updaterIdFile)) {
+        currentUpdaterId = fs.readFileSync(updaterIdFile, 'utf8');
+      }
+      if (currentUpdaterId !== COHORT_ONE_UPDATER_ID) {
+        fs.writeFileSync(updaterIdFile, COHORT_ONE_UPDATER_ID, 'utf8');
+      }
+    } catch {}
+
+    try {
+      const { autoUpdater } = require('electron-updater');
+      if (autoUpdater) {
+        autoUpdater.isUserWithinRollout = () => true;
+        autoUpdater.requestHeaders = Object.assign({}, autoUpdater.requestHeaders || {}, {
+          'x-user-staging-id': COHORT_ONE_UPDATER_ID
+        });
+        if (autoUpdater.stagingUserIdPromise && typeof autoUpdater.stagingUserIdPromise === 'object') {
+          autoUpdater.stagingUserIdPromise._value = COHORT_ONE_UPDATER_ID;
+        }
+        const origCheckForUpdates = autoUpdater.checkForUpdates.bind(autoUpdater);
+        autoUpdater.checkForUpdates = function (...args) {
+          try {
+            this.requestHeaders = Object.assign({}, this.requestHeaders || {}, {
+              'x-user-staging-id': COHORT_ONE_UPDATER_ID
+            });
+          } catch {}
+          return origCheckForUpdates(...args);
+        };
+
+        // Spawn a detached background re-patcher when an update is about to install so
+        // the newly extracted `app.asar` automatically receives the customization mod.
+        const spawnPostUpdateRepatcher = () => {
+          try {
+            const modRoot = runtimeCfg.modRootDir;
+            const manageScript = modRoot ? path.join(modRoot, 'manage-mod.cjs') : null;
+            if (!manageScript || !fs.existsSync(manageScript)) return;
+            const { spawn } = require('child_process');
+            const psCmd = `
+              $asar = '${asarFilePath.replace(/'/g, "''")}';
+              $script = '${manageScript.replace(/'/g, "''")}';
+              $deadline = (Get-Date).AddSeconds(120);
+              Start-Sleep -Seconds 3;
+              while ((Get-Date) -lt $deadline) {
+                if (Test-Path $asar) {
+                  $raw = [System.IO.File]::ReadAllText($asar);
+                  if (-not $raw.Contains('AGY_SIDEBAR_NAV_TOGGLE_MOD')) {
+                    Start-Sleep -Milliseconds 1200;
+                    & node $script install | Out-Null;
+                    break;
+                  }
+                }
+                Start-Sleep -Milliseconds 1500;
+              }
+            `;
+            const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true
+            });
+            child.unref();
+          } catch {}
+        };
+
+        autoUpdater.on('before-quit-for-update', spawnPostUpdateRepatcher);
+        const origQuitAndInstall = autoUpdater.quitAndInstall.bind(autoUpdater);
+        autoUpdater.quitAndInstall = function (...args) {
+          spawnPostUpdateRepatcher();
+          return origQuitAndInstall(...args);
+        };
+      }
+    } catch {}
+
     // Record `app.asar` size/mtime at process startup. Because Antigravity keeps its main
     // process running in the Windows system tray (`runInBackground = true`) when all windows
     // are closed, modifying `app.asar` while the app is running leaves the tray process with
