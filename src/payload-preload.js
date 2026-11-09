@@ -2134,11 +2134,16 @@
           'markdown-table-v2': true
         };
         let changed = false;
-        // Force `enable-voice-remote: false` because `language_server.exe` blocks remote voice in
-        // `(*Server).isVoiceAllowedIn` (`0x30d6160`) and rejects slash-delimited Cloud conversation IDs
-        // against `^[A-Za-z0-9_-]+$` in `voice.init` (`0x2c20fc0`), while Mendel enables it by default.
+        // Force `enable-voice-remote: false` and `enable-voice-remote-control: false` because
+        // `language_server.exe` blocks remote voice in `(*Server).isVoiceAllowedIn` (`0x30d6160`)
+        // and rejects slash-delimited Cloud conversation IDs against `^[A-Za-z0-9_-]+$` in `voice.init`
+        // (`0x2c20fc0`), while Mendel enables it by default.
         if (current['enable-voice-remote'] !== false) {
           current['enable-voice-remote'] = false;
+          changed = true;
+        }
+        if (current['enable-voice-remote-control'] !== false) {
+          current['enable-voice-remote-control'] = false;
           changed = true;
         }
         for (const [flagName, defaultVal] of Object.entries(defaultFlags)) {
@@ -2150,6 +2155,9 @@
         if (changed) {
           const nextRaw = JSON.stringify(current);
           window.localStorage.setItem(storageKey, nextRaw);
+          try {
+            window.dispatchEvent(new Event('agy-flag-overrides-write'));
+          } catch {}
           try {
             window.dispatchEvent(
               new StorageEvent('storage', {
@@ -2634,6 +2642,7 @@
         }
       } catch {}
       syncContextWindowLimitToActiveConversations(cachedTrajectoriesContext);
+      syncCustomContextUsageIndicators();
       customizeContextUsagePanel();
       updateUsageLimitPillUI();
     }
@@ -2699,9 +2708,14 @@
           provider._agySetStateWrapped = true;
           const origSetState = provider.setState.bind(provider);
           provider.setState = function (nextState) {
-            return origSetState(
+            const res = origSetState(
               applyContextWindowLimitToState(nextState, getConfiguredContextWindowLimit())
             );
+            requestAnimationFrame(() => {
+              syncCustomContextUsageIndicators();
+              customizeContextUsagePanel();
+            });
+            return res;
           };
         }
         try {
@@ -2952,6 +2966,20 @@
             typeof props.value.listen === 'function'
           ) {
             cachedTrajectoriesContext = props.value;
+          }
+          // In Antigravity 2.30.0 (`f_0000ca`), `cP()` checks `!!Lz()?.contextUsageIndicator`
+          // (`w2a` `buildBindings` context) before showing `contextUsageIndicatorEnabled` in
+          // `Settings -> Appearance -> Chat Layout`. Setting `{ enabled: true }` (without `.Indicator`)
+          // reveals the Settings switch while letting `syncCustomContextUsageIndicators()` render the
+          // indicator and popover in `.agy-composer-footer`.
+          if (
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.getAppVariant === 'function' &&
+            'contextUsageIndicator' in props.value &&
+            !props.value.contextUsageIndicator
+          ) {
+            props.value.contextUsageIndicator = { enabled: true };
           }
         }
         harvestCascadeConfigFromFiberHooks(fiber);
@@ -3255,6 +3283,521 @@
       }
     }
 
+    const CUSTOM_CONTEXT_INDICATOR_ATTR = 'data-agy-custom-context-indicator';
+    const CUSTOM_CONTEXT_POPOVER_ATTR = 'data-agy-custom-context-popover';
+    const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * 6;
+    let activeCustomContextPopover = null;
+    let activeCustomContextTriggerBtn = null;
+    let activeCustomContextConvoId = null;
+
+    function formatContextTokens(tokens) {
+      const n = Math.max(0, Math.round(Number(tokens) || 0));
+      if (n < 1000) return String(n);
+      if (n < 1000000) {
+        const s = (n / 1000).toFixed(1);
+        return (s.endsWith('.0') ? s.slice(0, -2) : s) + 'K';
+      }
+      const s = (n / 1000000).toFixed(1);
+      return (s.endsWith('.0') ? s.slice(0, -2) : s) + 'M';
+    }
+
+    function isContextUsageIndicatorEnabled() {
+      try {
+        if (window.localStorage) {
+          const raw = window.localStorage.getItem('jetski.developer.customFlagOverrides');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && parsed['enable-context-usage-indicator'] === false) {
+              return false;
+            }
+          }
+        }
+      } catch {}
+      try {
+        if (!cachedServices) ensureCoreContexts();
+        const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
+        if (storageSvc && typeof storageSvc.get === 'function') {
+          const val = storageSvc.get('contextUsageIndicatorEnabled');
+          if (val === 'false' || val === false) {
+            return false;
+          }
+        }
+      } catch {}
+      return true;
+    }
+
+    function getFooterConversationInfo(footerEl) {
+      const info = {
+        conversationId: null,
+        isRunning: false,
+        cascadeConfig: null,
+        customAgentSpec: null
+      };
+      if (!footerEl) return info;
+
+      let curr = getReactFiber(footerEl);
+      let depth = 0;
+      while (curr && depth < 50) {
+        const props = curr.memoizedProps;
+        if (props && typeof props === 'object') {
+          if (!info.conversationId && typeof props.cascadeId === 'string' && props.cascadeId) {
+            info.conversationId = props.cascadeId;
+          }
+          if (!info.conversationId && typeof props.conversationId === 'string' && props.conversationId) {
+            info.conversationId = props.conversationId;
+          }
+          if (props.isRunning === true) {
+            info.isRunning = true;
+          }
+          if (
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.sendUserCascadeMessage === 'function'
+          ) {
+            ensureAgentServiceCompactWrapped(props.value);
+          }
+          if (
+            !cachedOptimisticTrajectory &&
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.appendOptimisticUserMessage === 'function'
+          ) {
+            cachedOptimisticTrajectory = props.value;
+          }
+          if (
+            !cachedTrajectoriesContext &&
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.getAgentStates === 'function' &&
+            typeof props.value.peek === 'function' &&
+            typeof props.value.listen === 'function'
+          ) {
+            cachedTrajectoriesContext = props.value;
+          }
+        }
+        const hookedCfg = harvestCascadeConfigFromFiberHooks(curr);
+        if (hookedCfg && !info.cascadeConfig) {
+          info.cascadeConfig = hookedCfg.cascadeConfig;
+          info.customAgentSpec = hookedCfg.customAgentSpec;
+        }
+        curr = curr.return;
+        depth++;
+      }
+      return info;
+    }
+
+    /**
+     * Computes the exact `Upc` / `Vpc` context window usage summary for `conversationId` from
+     * `cachedTrajectoriesContext.getAgentStates().get(conversationId).provider.getState()`.
+     */
+    function computeContextWindowSummaryForConvo(conversationId) {
+      if (!conversationId || !cachedTrajectoriesContext || typeof cachedTrajectoriesContext.getAgentStates !== 'function') {
+        return null;
+      }
+      let statesMap = null;
+      try {
+        statesMap = cachedTrajectoriesContext.getAgentStates();
+      } catch {}
+      if (!statesMap || typeof statesMap.get !== 'function') return null;
+
+      const entry = statesMap.get(conversationId);
+      const provider = entry && entry.provider;
+      if (!provider || typeof provider.getState !== 'function') return null;
+
+      let state = null;
+      try {
+        state = provider.getState();
+      } catch {}
+      const usage = state && state.contextWindowUsage;
+      if (!usage || !(usage.estimatedTokensUsed > 0)) {
+        return null;
+      }
+
+      const usedTokens = Number(usage.estimatedTokensUsed) || 0;
+      const maxTokens = getConfiguredContextWindowLimit() || Number(usage.maxContextTokens) || 256000;
+      if (usedTokens <= 0 || maxTokens <= 0) {
+        return null;
+      }
+
+      const tokenGroups = Array.isArray(usage.tokenGroups) ? usage.tokenGroups : [];
+      let rawChatTokens = 0;
+      for (let i = 0; i < tokenGroups.length; i++) {
+        const g = tokenGroups[i];
+        if (
+          g &&
+          (g.type === 7 || g.type === 'TOKEN_TYPE_CHAT_MESSAGES' || g.type === 'CHAT_MESSAGES')
+        ) {
+          rawChatTokens += Number(g.numTokens) || 0;
+        }
+      }
+      const conversationTokens = Math.min(rawChatTokens, usedTokens);
+      const instructionTokens = Math.max(0, usedTokens - conversationTokens);
+      const freeTokens = Math.max(0, maxTokens - usedTokens);
+      const usedFraction = Math.min(1, usedTokens / maxTokens);
+
+      let compactedSinceLastCall = false;
+      const lastStepIndex = typeof usage.lastStepIndex === 'number' ? usage.lastStepIndex : 0;
+      const steps =
+        state.trajectorySlice && Array.isArray(state.trajectorySlice.stepsInSlice)
+          ? state.trajectorySlice.stepsInSlice
+          : [];
+      for (let d = steps.length - 1; d >= 0; d--) {
+        const step = steps[d];
+        const stepIdx =
+          step &&
+          step.metadata &&
+          step.metadata.sourceTrajectoryStepInfo &&
+          typeof step.metadata.sourceTrajectoryStepInfo.stepIndex === 'number'
+            ? step.metadata.sourceTrajectoryStepInfo.stepIndex
+            : -1;
+        if (stepIdx >= 0 && stepIdx < lastStepIndex) {
+          break;
+        }
+        if (
+          stepIdx >= 0 &&
+          (step.type === 23 || step.type === 'CORTEX_STEP_TYPE_CHECKPOINT') &&
+          (step.status === 3 || step.status === 'CORTEX__STEP_STATUS_DONE' || step.status === 'CORTEX_STEP_STATUS_DONE') &&
+          (!step.step || step.step.case !== 'checkpoint' || !step.step.value || !step.step.value.intentOnly)
+        ) {
+          compactedSinceLastCall = true;
+          break;
+        }
+      }
+      if (
+        !compactedSinceLastCall &&
+        Array.isArray(state.compactedAtStepIndices) &&
+        state.compactedAtStepIndices.some((idx) => Number(idx) >= lastStepIndex)
+      ) {
+        compactedSinceLastCall = true;
+      }
+
+      return {
+        usedTokens,
+        maxTokens,
+        usedFraction,
+        instructionTokens,
+        conversationTokens,
+        freeTokens,
+        compactedSinceLastCall
+      };
+    }
+
+    function closeCustomContextUsagePopover() {
+      if (activeCustomContextPopover) {
+        activeCustomContextPopover.remove();
+        activeCustomContextPopover = null;
+      }
+      if (activeCustomContextTriggerBtn) {
+        activeCustomContextTriggerBtn.setAttribute('aria-expanded', 'false');
+        activeCustomContextTriggerBtn = null;
+      }
+      activeCustomContextConvoId = null;
+    }
+
+    function updateCustomContextPopoverPosition() {
+      if (!activeCustomContextPopover || !activeCustomContextTriggerBtn || !document.body.contains(activeCustomContextTriggerBtn)) {
+        closeCustomContextUsagePopover();
+        return;
+      }
+      const rect = activeCustomContextTriggerBtn.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        closeCustomContextUsagePopover();
+        return;
+      }
+      const bottomPx = Math.max(8, Math.round(window.innerHeight - rect.top + 8));
+      const rightPx = Math.max(8, Math.round(window.innerWidth - rect.right));
+      activeCustomContextPopover.style.bottom = bottomPx + 'px';
+      activeCustomContextPopover.style.right = rightPx + 'px';
+    }
+
+    function updateCustomContextPopoverContent(panel, summary, footerInfo) {
+      if (!panel || !summary) return;
+      const percent = Math.round(summary.usedFraction * 100);
+      const instPct = summary.maxTokens > 0 ? (summary.instructionTokens / summary.maxTokens) * 100 : 0;
+      const convoPct = summary.maxTokens > 0 ? (summary.conversationTokens / summary.maxTokens) * 100 : 0;
+
+      panel._agySummary = summary;
+      if (footerInfo) {
+        if (footerInfo.conversationId) {
+          panel._agyConversationId = footerInfo.conversationId;
+          panel.setAttribute('data-conversation-id', footerInfo.conversationId);
+        }
+        panel._agyIsRunning = Boolean(footerInfo.isRunning);
+        if (footerInfo.cascadeConfig) panel._agyCascadeConfig = footerInfo.cascadeConfig;
+        if (footerInfo.customAgentSpec) panel._agyCustomAgentSpec = footerInfo.customAgentSpec;
+      }
+
+      const pctEl = panel.querySelector('[data-agy-cw-metric="percent"]');
+      if (pctEl && pctEl.textContent !== percent + '%') {
+        pctEl.textContent = percent + '%';
+      }
+      const usedOfMaxEl = panel.querySelector('[data-agy-cw-metric="used-of-max"]');
+      const usedOfMaxText =
+        formatContextTokens(summary.usedTokens) + ' of ' + formatContextTokens(summary.maxTokens) + ' tokens used';
+      if (usedOfMaxEl && usedOfMaxEl.textContent !== usedOfMaxText) {
+        usedOfMaxEl.textContent = usedOfMaxText;
+      }
+      const barContainer = panel.querySelector('[data-agy-cw-metric="bar"]');
+      if (barContainer) {
+        const barAria = percent + '% of the context window used';
+        if (barContainer.getAttribute('aria-label') !== barAria) {
+          barContainer.setAttribute('aria-label', barAria);
+        }
+      }
+      const instBar = panel.querySelector('[data-agy-cw-metric="bar-inst"]');
+      if (instBar) {
+        instBar.style.width = instPct + '%';
+      }
+      const convoBar = panel.querySelector('[data-agy-cw-metric="bar-convo"]');
+      if (convoBar) {
+        convoBar.style.width = convoPct + '%';
+      }
+      const instVal = panel.querySelector('[data-agy-cw-metric="val-inst"]');
+      const instStr = formatContextTokens(summary.instructionTokens);
+      if (instVal && instVal.textContent !== instStr) {
+        instVal.textContent = instStr;
+      }
+      const convoVal = panel.querySelector('[data-agy-cw-metric="val-convo"]');
+      const convoStr = formatContextTokens(summary.conversationTokens);
+      if (convoVal && convoVal.textContent !== convoStr) {
+        convoVal.textContent = convoStr;
+      }
+      const freeVal = panel.querySelector('[data-agy-cw-metric="val-free"]');
+      const freeStr = formatContextTokens(summary.freeTokens);
+      if (freeVal && freeVal.textContent !== freeStr) {
+        freeVal.textContent = freeStr;
+      }
+      const descEl = panel.querySelector('[data-agy-cw-metric="desc"]');
+      const descStr = summary.compactedSinceLastCall
+        ? 'Compacted since the last response; counts update after the next one.'
+        : 'When it fills up, older turns are summarized to make room.';
+      if (descEl && descEl.textContent !== descStr) {
+        descEl.textContent = descStr;
+      }
+    }
+
+    function openCustomContextUsagePopover(triggerBtn, footerEl) {
+      closeCustomContextUsagePopover();
+      const footerInfo = getFooterConversationInfo(footerEl);
+      const conversationId = footerInfo.conversationId || triggerBtn.getAttribute('data-conversation-id');
+      const summary = computeContextWindowSummaryForConvo(conversationId);
+      if (!summary) return;
+
+      const wrapper = document.createElement('div');
+      wrapper.setAttribute(CUSTOM_CONTEXT_POPOVER_ATTR, 'true');
+      wrapper.className = 'fixed z-[6000]';
+
+      const popup = document.createElement('div');
+      popup.setAttribute('data-popover-popup', '');
+      popup.className =
+        'agy-overlay surface-glass bg-card text-foreground outline-none rounded-lg border border-border shadow-md no-focus-ring flex flex-col gap-px w-80 p-0 animate-slideIn';
+
+      const scrollWrap = document.createElement('div');
+      scrollWrap.className =
+        'overflow-y-auto overscroll-y-none w-full max-h-96 flex flex-col gap-px scrollbar-none';
+
+      const panel = document.createElement('div');
+      panel.setAttribute('data-testid', 'context-usage-panel');
+      panel.className = 'flex flex-col gap-2 p-3 text-xs';
+      panel.innerHTML =
+        '<div class="flex items-center justify-between">' +
+          '<span class="font-medium uppercase tracking-wide text-muted-foreground">Context window</span>' +
+          '<span data-agy-cw-metric="percent" class="font-medium tabular-nums text-foreground"></span>' +
+        '</div>' +
+        '<div data-agy-cw-metric="used-of-max" class="text-foreground tabular-nums"></div>' +
+        '<div data-agy-cw-metric="bar" class="flex h-1.5 w-full overflow-hidden rounded-full bg-muted" role="img">' +
+          '<div data-agy-cw-metric="bar-inst" class="h-full bg-foreground/70"></div>' +
+          '<div data-agy-cw-metric="bar-convo" class="h-full bg-foreground/40"></div>' +
+        '</div>' +
+        '<dl class="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">' +
+          '<span aria-hidden="true" class="h-2 w-2 rounded-full bg-foreground/70"></span>' +
+          '<dt class="text-foreground">Instructions and tools</dt>' +
+          '<dd data-agy-cw-metric="val-inst" class="text-right tabular-nums text-foreground"></dd>' +
+          '<span aria-hidden="true" class="h-2 w-2 rounded-full bg-foreground/40"></span>' +
+          '<dt class="text-foreground">Conversation</dt>' +
+          '<dd data-agy-cw-metric="val-convo" class="text-right tabular-nums text-foreground"></dd>' +
+          '<span aria-hidden="true" class="h-2 w-2 rounded-full border border-foreground/30 bg-muted"></span>' +
+          '<dt class="text-foreground">Free</dt>' +
+          '<dd data-agy-cw-metric="val-free" class="text-right tabular-nums text-foreground"></dd>' +
+        '</dl>' +
+        '<p data-agy-cw-metric="desc" class="text-muted-foreground"></p>';
+
+      scrollWrap.appendChild(panel);
+      popup.appendChild(scrollWrap);
+      wrapper.appendChild(popup);
+      document.body.appendChild(wrapper);
+
+      activeCustomContextPopover = wrapper;
+      activeCustomContextTriggerBtn = triggerBtn;
+      activeCustomContextConvoId = conversationId;
+      triggerBtn.setAttribute('aria-expanded', 'true');
+
+      updateCustomContextPopoverContent(panel, summary, footerInfo);
+      updateCustomContextPopoverPosition();
+      customizeContextUsagePanel();
+    }
+
+    /**
+     * Mounts and updates `[data-testid="context-usage-indicator"]` inside `.agy-composer-footer`
+     * on Antigravity 2.30.0+ where `buildBindings.contextUsageIndicator` is omitted from the external
+     * bundle (`f_0000ca`), while automatically deferring to any native indicator if present.
+     */
+    function syncCustomContextUsageIndicators() {
+      const enabled = isContextUsageIndicatorEnabled();
+      const footers = document.querySelectorAll('.agy-composer-footer');
+
+      for (let i = 0; i < footers.length; i++) {
+        const footer = footers[i];
+        const nativeIndicator = footer.querySelector(
+          '[data-testid="context-usage-indicator"]:not([' + CUSTOM_CONTEXT_INDICATOR_ATTR + '="true"])'
+        );
+        const existingCustom = footer.querySelector(
+          'button[' + CUSTOM_CONTEXT_INDICATOR_ATTR + '="true"]'
+        );
+
+        if (nativeIndicator || !enabled) {
+          if (existingCustom) {
+            if (activeCustomContextTriggerBtn === existingCustom) {
+              closeCustomContextUsagePopover();
+            }
+            existingCustom.remove();
+          }
+          continue;
+        }
+
+        const footerInfo = getFooterConversationInfo(footer);
+        const conversationId = footerInfo.conversationId;
+        const summary = conversationId ? computeContextWindowSummaryForConvo(conversationId) : null;
+
+        if (!summary) {
+          if (existingCustom) {
+            if (activeCustomContextTriggerBtn === existingCustom) {
+              closeCustomContextUsagePopover();
+            }
+            existingCustom.remove();
+          }
+          continue;
+        }
+
+        const rightToolbar =
+          footer.querySelector('.shrink-0.flex.items-center') || footer.lastElementChild;
+        if (!rightToolbar) continue;
+
+        let btn = existingCustom;
+        if (!btn) {
+          btn = document.createElement('button');
+          btn.type = 'button';
+          btn.setAttribute('data-testid', 'context-usage-indicator');
+          btn.setAttribute(CUSTOM_CONTEXT_INDICATOR_ATTR, 'true');
+          btn.setAttribute('aria-expanded', 'false');
+          btn.innerHTML =
+            '<svg aria-hidden="true" viewBox="0 0 16 16" class="h-3.5 w-3.5 -rotate-90">' +
+              '<circle cx="8" cy="8" r="6" fill="none" stroke-width="2" class="stroke-current opacity-25"></circle>' +
+              '<circle data-agy-cw-ring="fg" cx="8" cy="8" r="6" fill="none" stroke-width="2" stroke-linecap="round" stroke-dasharray="' +
+                CONTEXT_RING_CIRCUMFERENCE +
+                '" stroke-dashoffset="' +
+                CONTEXT_RING_CIRCUMFERENCE +
+                '" class="stroke-current"></circle>' +
+            '</svg>' +
+            '<span data-agy-cw-label="true">0%</span>';
+
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (activeCustomContextPopover && activeCustomContextTriggerBtn === btn) {
+              closeCustomContextUsagePopover();
+            } else {
+              openCustomContextUsagePopover(btn, footer);
+            }
+          });
+
+          const anchorBefore = rightToolbar.lastElementChild;
+          if (anchorBefore) {
+            rightToolbar.insertBefore(btn, anchorBefore);
+          } else {
+            rightToolbar.appendChild(btn);
+          }
+        } else {
+          const anchorBefore = rightToolbar.lastElementChild;
+          if (anchorBefore && anchorBefore !== btn && btn.nextElementSibling !== anchorBefore) {
+            rightToolbar.insertBefore(btn, anchorBefore);
+          }
+        }
+
+        const percent = Math.round(summary.usedFraction * 100);
+        const isWarning = summary.usedFraction >= 0.8;
+        const targetClass =
+          'agy-button agy-button-xs inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 bg-transparent hover:text-foreground hover:bg-secondary focus-visible:text-foreground focus-visible:bg-secondary h-6 text-xs rounded-md px-2.5 gap-1 tabular-nums ' +
+          (isWarning ? 'text-warning' : 'text-muted-foreground');
+        if (btn.className !== targetClass) {
+          btn.className = targetClass;
+        }
+        if (btn.getAttribute('data-conversation-id') !== conversationId) {
+          btn.setAttribute('data-conversation-id', conversationId);
+        }
+        const targetAria = summary.compactedSinceLastCall
+          ? 'Context window about ' + percent + '% full, compacted since the last response'
+          : 'Context window ' + percent + '% full';
+        if (btn.getAttribute('aria-label') !== targetAria) {
+          btn.setAttribute('aria-label', targetAria);
+        }
+
+        const fgCircle = btn.querySelector('[data-agy-cw-ring="fg"]');
+        const targetOffset = String(CONTEXT_RING_CIRCUMFERENCE * (1 - summary.usedFraction));
+        if (fgCircle && fgCircle.getAttribute('stroke-dashoffset') !== targetOffset) {
+          fgCircle.setAttribute('stroke-dashoffset', targetOffset);
+        }
+
+        const labelSpan = btn.querySelector('[data-agy-cw-label="true"]');
+        const targetLabel = (summary.compactedSinceLastCall ? '~' : '') + percent + '%';
+        if (labelSpan && labelSpan.textContent !== targetLabel) {
+          labelSpan.textContent = targetLabel;
+        }
+
+        if (activeCustomContextPopover && activeCustomContextTriggerBtn === btn) {
+          const panel = activeCustomContextPopover.querySelector('[data-testid="context-usage-panel"]');
+          if (panel) {
+            updateCustomContextPopoverContent(panel, summary, footerInfo);
+          }
+          updateCustomContextPopoverPosition();
+        }
+      }
+
+      if (
+        activeCustomContextPopover &&
+        (!activeCustomContextTriggerBtn || !document.body.contains(activeCustomContextTriggerBtn))
+      ) {
+        closeCustomContextUsagePopover();
+      }
+    }
+
+    document.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (!activeCustomContextPopover) return;
+        const target = e.target;
+        if (
+          target &&
+          (activeCustomContextPopover.contains(target) ||
+            (activeCustomContextTriggerBtn && activeCustomContextTriggerBtn.contains(target)))
+        ) {
+          return;
+        }
+        closeCustomContextUsagePopover();
+      },
+      true
+    );
+
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Escape' && activeCustomContextPopover) {
+          closeCustomContextUsagePopover();
+        }
+      },
+      true
+    );
+
     /**
      * Customizes `[data-testid="context-usage-panel"]` inside the Context Window popover:
      * 1. Removes any sibling `div.border-t` (`<Tpc />` Usage section) if present.
@@ -3275,13 +3818,13 @@
         }
 
         // Walk up the React fiber tree from `panel` (`dqc`) through the portal to `bqc`, `hwc`, `kwc`,
-        // `M1a.Provider`, and `kB.Provider`.
+        // `M1a.Provider`, and `kB.Provider` (or read attached `_agy*` metadata on 2.30.0+ custom popover).
         let fiber = getReactFiber(panel);
-        let summary = null;
-        let conversationId = null;
-        let isRunning = false;
-        let cascadeConfig = null;
-        let customAgentSpec = null;
+        let summary = panel._agySummary || null;
+        let conversationId = panel._agyConversationId || panel.getAttribute('data-conversation-id') || null;
+        let isRunning = Boolean(panel._agyIsRunning);
+        let cascadeConfig = panel._agyCascadeConfig || null;
+        let customAgentSpec = panel._agyCustomAgentSpec || null;
         let agentService = cachedAgentService;
         let optimisticTrajectory = cachedOptimisticTrajectory;
 
@@ -3521,6 +4064,7 @@
       syncFinishedConversationsToTop();
       ensureContextIndicatorPrefEnabled();
       enableNativeInlineAutocomplete();
+      syncCustomContextUsageIndicators();
       customizeContextUsagePanel();
       const runningEmptyPath = document.querySelector('[data-testid="running-empty"] > svg > path');
       if (runningEmptyPath && !runningEmptyPath.hasAttribute('data-agy-task-alt')) {
@@ -3549,7 +4093,10 @@
         attributeFilter: ['disabled']
       });
       window.addEventListener('resize', () => {
-        requestAnimationFrame(() => repositionVoiceDockAboveComposer(null));
+        requestAnimationFrame(() => {
+          repositionVoiceDockAboveComposer(null);
+          updateCustomContextPopoverPosition();
+        });
       });
       runMainWorldPass();
       setTimeout(() => fetchQuotaGroups(false), 1200);
@@ -4548,6 +5095,10 @@
           current['enable-voice-remote'] = false;
           changed = true;
         }
+        if (current['enable-voice-remote-control'] !== false) {
+          current['enable-voice-remote-control'] = false;
+          changed = true;
+        }
         for (const [k, v] of [
           ['enable-developer-mode', true],
           ['enable-context-usage-indicator', true],
@@ -4565,6 +5116,11 @@
         }
         if (changed) {
           ls.setItem(storageKey, JSON.stringify(current));
+          try {
+            if (g.window && typeof g.window.dispatchEvent === 'function' && typeof g.Event === 'function') {
+              g.window.dispatchEvent(new g.Event('agy-flag-overrides-write'));
+            }
+          } catch {}
         }
       }
     } catch {}
