@@ -2101,12 +2101,598 @@
       } catch {}
     }
 
+    const STATIC_PROMPT_SENTENCES = [
+      'Can you check if there are any issues with this implementation?',
+      'Can you check why this is not working and fix it?',
+      'Can you explain how this works step by step?',
+      'Can you fix the bug and verify that all tests pass?',
+      'Can you update the README and push the changes to GitHub?',
+      'Could you check if this is working properly?',
+      'Could you explain what caused this issue?',
+      'Would you mind checking the logs for any errors?',
+      'Should we refactor this into a separate module?',
+      'Please review the changes and run the verification suite.',
+      'Please re-apply the patches and verify everything passes.',
+      'Please package the code and push it to GitHub.',
+      'Make sure all existing functionality continues to work.',
+      'Check if there are any edge cases or regressions we missed.',
+      'Refactor this module to be cleaner and more modular.',
+      'Run the tests and check the output for any errors.',
+      'What is the root cause of this issue?',
+      'Why is this not working as expected?',
+      'Where is this function defined in the codebase?',
+      'When does this state get updated?',
+      'How does this component handle state updates?',
+      'How do I configure this setting?',
+      'Show me a summary of what changed.',
+      'Commit these changes and push to the repository.',
+      'Let us implement this cleanly without breaking existing behavior.',
+      'Let\'s test this and verify everything works.',
+      'Test the changes and verify that all checks pass.',
+      'Testing inline prompt autocomplete in the chat box.',
+      'Fix the issue and verify that all tests pass.',
+      'Update the implementation and run the verification script.',
+      'Create a clean modular solution for this task.',
+      'Build and package the project, then push to GitHub.',
+      'Add error handling and verify edge cases.',
+      'Remove the unused code and clean up the file.',
+      'Search the codebase for all references to this symbol.',
+      'Find where this configuration is loaded and applied.',
+      'Explain how this feature works in detail.',
+      'Summarize the changes we made in this session.',
+      'Review the code for any potential bugs or edge cases.',
+      'Optimize this logic for better performance.',
+      'Debug why this feature flag is not taking effect.',
+      'Analyze the root cause before making changes.',
+      'Verify that the patch is installed and working properly.',
+      'Open the project folder and inspect the files.',
+      'Tell me what options are available for this setting.',
+      'Give me a quick overview of how this works.',
+      'Help me troubleshoot and fix this issue.',
+      'Write a test script to verify this behavior.',
+      'Install the missing dependencies and run the project.',
+      'I don\'t think this one is working, could you check?',
+      'I want to customize this behavior and test it.',
+      'I need you to check the codebase and fix this bug.',
+      'We should verify that all tests pass before pushing.',
+      'The current implementation needs to handle this edge case.',
+      'This feature should work seamlessly across updates.',
+      'Is there any issue with the current configuration?',
+      'Are there any other places where this is used?',
+      'Do we need to re-apply the patch after updating?',
+      'Does this work with the latest version of Antigravity?',
+      'Hello, can you check the current status of the project?',
+      'Hi, let\'s review the latest changes in the workspace.'
+    ];
+
+    const PHRASE_CONTINUATIONS = [
+      ['i don\'t think this', ' is working, could you check?'],
+      ['i don\'t think', ' this is working, could you check?'],
+      ['i want to', ' make sure this works properly'],
+      ['i need to', ' verify that everything is working'],
+      ['i need you to', ' check and fix this issue'],
+      ['could you check', ' if this is working properly?'],
+      ['could you', ' check if this is working?'],
+      ['can you check', ' why this is happening?'],
+      ['can you fix', ' this issue and verify it works?'],
+      ['can you explain', ' how this works?'],
+      ['can you update', ' the documentation and push to GitHub?'],
+      ['can you', ' check if there are any issues with this?'],
+      ['please check', ' if there are any issues with this.'],
+      ['please fix', ' this bug and run the tests.'],
+      ['please update', ' the README and commit the changes.'],
+      ['re-apply the', ' patches and verify everything works.'],
+      ['reapply the', ' patches and verify everything works.'],
+      ['apply the', ' patches and verify the build.'],
+      ['push it to', ' GitHub'],
+      ['push to', ' GitHub'],
+      ['commit and', ' push to GitHub'],
+      ['package the', ' code and push it to GitHub'],
+      ['run the', ' verification tests'],
+      ['fix the', ' issue and verify everything passes'],
+      ['check the', ' implementation for any edge cases'],
+      ['update the', ' version and push a new release'],
+      ['test the', ' implementation and verify it works'],
+      ['verify that', ' everything is working properly'],
+      ['in the', ' current workspace'],
+      ['without breaking', ' existing functionality'],
+      ['make sure', ' all tests pass before finishing'],
+      ['what is the', ' root cause of this issue?'],
+      ['why is this', ' not working as expected?'],
+      ['how do i', ' configure this option?'],
+      ['how does', ' this work under the hood?'],
+      ['is there any', ' issue with the current setup?'],
+      ['let\'s', ' test this and verify it works'],
+      ['look into', ' why this is happening'],
+      ['figure out', ' the root cause of this issue']
+    ];
+
+    const LAST_WORD_CONTINUATIONS = {
+      'check': ' if this is working properly',
+      'verify': ' that all tests pass',
+      'test': ' the latest changes',
+      'testing': ' inline autocomplete in the input box',
+      'fix': ' the issue and run the tests',
+      'update': ' the code and verify everything works',
+      'run': ' the verification suite',
+      'build': ' and package the project',
+      'push': ' the changes to GitHub',
+      'commit': ' the changes and push to GitHub',
+      'create': ' a clean implementation',
+      'add': ' support for this feature',
+      'remove': ' the unused code',
+      'refactor': ' this to be cleaner and more modular',
+      'explain': ' how this works',
+      'review': ' the implementation for edge cases',
+      'debug': ' why this is happening',
+      'search': ' the codebase for references',
+      'find': ' where this is defined',
+      'open': ' the file and inspect the code',
+      'show': ' me what changed',
+      'please': ' check if everything is working',
+      'because': ' of the configuration override',
+      'whether': ' this works as expected',
+      'should': ' work properly now',
+      'would': ' like to test this feature',
+      'could': ' you check if this works?'
+    };
+
+    const WORD_CONTINUATIONS = [
+      ['autocomp', 'autocomplete'],
+      ['antigrav', 'Antigravity'],
+      ['convers', 'conversation'],
+      ['config', 'configuration'],
+      ['customiz', 'customization'],
+      ['implem', 'implementation'],
+      ['verif', 'verify that everything works'],
+      ['refac', 'refactor'],
+      ['worksp', 'workspace'],
+      ['subag', 'subagent'],
+      ['featu', 'feature flags'],
+      ['settin', 'settings'],
+      ['termin', 'terminal'],
+      ['artif', 'artifact'],
+      ['depend', 'dependencies'],
+      ['patch', 'patches'],
+      ['releas', 'release'],
+      ['repos', 'repository'],
+      ['docum', 'documentation'],
+      ['perfor', 'performance'],
+      ['compo', 'component'],
+      ['funct', 'function'],
+      ['probl', 'problem'],
+      ['solut', 'solution'],
+      ['behav', 'behavior'],
+      ['envir', 'environment'],
+      ['avail', 'available'],
+      ['working', 'working properly'],
+      ['check', 'check if this works'],
+      ['test', 'test this feature'],
+      ['expl', 'explain how this works'],
+      ['upda', 'update the implementation'],
+      ['crea', 'create a new module'],
+      ['revi', 'review the changes'],
+      ['debu', 'debug this issue'],
+      ['opti', 'optimize performance'],
+      ['pack', 'package and push to GitHub'],
+      ['comm', 'commit and push the changes'],
+      ['inst', 'install the patch']
+    ];
+
+    let cachedDynamicCorpus = { ts: 0, phrases: [], words: [] };
+
+    function isInputAutocompleteFlagEnabled() {
+      try {
+        if (!window.localStorage) return true;
+        const raw = window.localStorage.getItem('jetski.developer.customFlagOverrides');
+        if (!raw) return true;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && parsed['enable-input-autocomplete'] === false) {
+          return false;
+        }
+      } catch {}
+      return true;
+    }
+
+    /**
+     * Collects recent conversation titles from Redux and code/file tokens from the active DOM
+     * so inline ghost-text completions adapt to the user's current project and history.
+     */
+    function getDynamicAutocompleteCorpus() {
+      const now = Date.now();
+      if (now - cachedDynamicCorpus.ts < 3000) {
+        return cachedDynamicCorpus;
+      }
+
+      const phraseSet = new Set();
+      const wordSet = new Set();
+
+      const addTextTokens = (txt) => {
+        if (!txt || typeof txt !== 'string') return;
+        const cleaned = txt.replace(/\s+/g, ' ').trim();
+        if (cleaned.length >= 6 && cleaned.length <= 140) {
+          phraseSet.add(cleaned);
+        }
+        const matches = cleaned.match(/[A-Za-z][A-Za-z0-9_.-]{3,36}/g);
+        if (matches) {
+          for (let i = 0; i < matches.length; i++) {
+            wordSet.add(matches[i]);
+          }
+        }
+      };
+
+      try {
+        if (cachedReduxStore && typeof cachedReduxStore.getState === 'function') {
+          const state = cachedReduxStore.getState();
+          const summaries = state && state.trajectorySummaries && state.trajectorySummaries.summaries;
+          if (summaries && typeof summaries === 'object') {
+            const keys = Object.keys(summaries);
+            for (let i = 0; i < Math.min(keys.length, 40); i++) {
+              const s = summaries[keys[i]];
+              if (s && typeof s.summary === 'string') {
+                addTextTokens(s.summary);
+              }
+            }
+          }
+        }
+      } catch {}
+
+      try {
+        const codeEls = document.querySelectorAll('code, [data-testid="breadcrumb-segment"]');
+        for (let i = 0; i < Math.min(codeEls.length, 60); i++) {
+          const t = codeEls[i].textContent ? codeEls[i].textContent.trim() : '';
+          if (t && t.length >= 4 && t.length <= 48 && !/\s/.test(t)) {
+            wordSet.add(t);
+          }
+        }
+      } catch {}
+
+      cachedDynamicCorpus = {
+        ts: now,
+        phrases: Array.from(phraseSet),
+        words: Array.from(wordSet)
+      };
+      return cachedDynamicCorpus;
+    }
+
+    /**
+     * Computes a fast, context-aware inline ghost-text completion (`replacement`) when
+     * `language_server.exe`'s `GetInputCompletion` returns `{}` on external builds
+     * (because `s.config.EnvironmentConfig.IsGoogleEnvironment` is `false`).
+     */
+    function computeLocalInputCompletion(req) {
+      if (!req || !isInputAutocompleteFlagEnabled()) return null;
+      const content = typeof req.content === 'string' ? req.content : '';
+      const cursor = typeof req.cursor === 'bigint' ? Number(req.cursor) : Number(req.cursor ?? -1);
+      if (!content || !Number.isFinite(cursor) || cursor < 2 || cursor > content.length) {
+        return null;
+      }
+
+      const afterCursor = content.slice(cursor);
+      // Only show inline ghost text when typing at the end of the input or end of the current line
+      if (afterCursor.length > 0 && !/^\s*(\n|$)/.test(afterCursor)) {
+        return null;
+      }
+
+      const beforeCursor = content.slice(0, cursor);
+      const lastNewline = beforeCursor.lastIndexOf('\n');
+      const linePrefix = beforeCursor.slice(lastNewline + 1);
+      const trimmedLine = linePrefix.trimStart();
+      if (trimmedLine.length < 2) {
+        return null;
+      }
+
+      // Do not interfere with `@` mention or `/` command dropdown popups
+      if (/^\/[^\s]*$/.test(trimmedLine) || /(?:^|\s)@[^\s]*$/.test(linePrefix)) {
+        return null;
+      }
+
+      const lowerLine = trimmedLine.toLowerCase();
+      const corpus = getDynamicAutocompleteCorpus();
+
+      // 1. Full line prefix match against dynamic conversation phrases and static prompt sentences
+      const allSentences = corpus.phrases.concat(STATIC_PROMPT_SENTENCES);
+      for (let i = 0; i < allSentences.length; i++) {
+        const candidate = allSentences[i];
+        if (
+          candidate.length > trimmedLine.length + 2 &&
+          candidate.toLowerCase().indexOf(lowerLine) === 0
+        ) {
+          const suffix = candidate.slice(trimmedLine.length);
+          if (suffix && suffix.trim().length > 0) {
+            return suffix;
+          }
+        }
+      }
+
+      // 2. Trailing clause / multi-word phrase continuation
+      const normalizedTail = linePrefix.toLowerCase().replace(/\s+/g, ' ');
+      for (let i = 0; i < PHRASE_CONTINUATIONS.length; i++) {
+        const trigger = PHRASE_CONTINUATIONS[i][0];
+        const continuation = PHRASE_CONTINUATIONS[i][1];
+        if (
+          normalizedTail === trigger ||
+          normalizedTail.endsWith(' ' + trigger)
+        ) {
+          return continuation;
+        }
+        if (
+          normalizedTail === trigger + ' ' ||
+          normalizedTail.endsWith(' ' + trigger + ' ')
+        ) {
+          return continuation.replace(/^\s+/, '');
+        }
+        // Also match when the user has typed `trigger` plus 1-5 characters of `continuation`
+        if (continuation.startsWith(' ')) {
+          const fullPhrase = trigger + continuation.toLowerCase();
+          const tailIdx = normalizedTail.lastIndexOf(trigger + ' ');
+          if (tailIdx !== -1 && (tailIdx === 0 || normalizedTail[tailIdx - 1] === ' ')) {
+            const typedPart = normalizedTail.slice(tailIdx);
+            if (typedPart.length > trigger.length + 1 && fullPhrase.indexOf(typedPart) === 0) {
+              const rem = (trigger + continuation).slice(typedPart.length);
+              if (rem.length >= 2) return rem;
+            }
+          }
+        }
+      }
+
+      // 3. Last-word clause continuation (when the user just completed a word or added a space)
+      const lastWordMatch = linePrefix.match(/(?:^|\s)([a-zA-Z']+)(\s?)$/);
+      if (lastWordMatch && lastWordMatch[1]) {
+        const lw = lastWordMatch[1].toLowerCase();
+        const hasTrailingSpace = lastWordMatch[2] === ' ';
+        const lwCont = LAST_WORD_CONTINUATIONS[lw];
+        if (lwCont) {
+          return hasTrailingSpace ? lwCont.replace(/^\s+/, '') : lwCont;
+        }
+      }
+
+      // 4. Current word prefix completion (when typing a word of 3+ characters)
+      const wordMatch = linePrefix.match(/(?:^|[\s(])([A-Za-z][A-Za-z0-9_.-]{2,})$/);
+      if (wordMatch && wordMatch[1]) {
+        const wordPrefix = wordMatch[1];
+        const lowerWord = wordPrefix.toLowerCase();
+
+        // Check dynamic workspace/code tokens first
+        for (let i = 0; i < corpus.words.length; i++) {
+          const w = corpus.words[i];
+          if (w.length > wordPrefix.length + 1 && w.toLowerCase().indexOf(lowerWord) === 0) {
+            return w.slice(wordPrefix.length);
+          }
+        }
+
+        // Check curated developer/prompt vocabulary
+        for (let i = 0; i < WORD_CONTINUATIONS.length; i++) {
+          const fullWord = WORD_CONTINUATIONS[i][1];
+          if (
+            fullWord.length > wordPrefix.length + 1 &&
+            fullWord.toLowerCase().indexOf(lowerWord) === 0
+          ) {
+            return fullWord.slice(wordPrefix.length);
+          }
+        }
+      }
+
+      return null;
+    }
+
+    /**
+     * Fixes the two upstream gates that prevent `enable-input-autocomplete` (`<zkb />` Lexical
+     * ghost-text Tab autocomplete) from working on external desktop builds:
+     * 1. Frontend `oka(a, b)` precedence bug in `F8c`: `inputComponent.applyAll` sets
+     *    `{ customFlag: "enable-input-autocomplete", feature: { disableInlineCompletion: false } }`,
+     *    but `oka()` evaluates `applyFirst` AFTER `applyAll`, so `{ userCohort: ["external"],
+     *    feature: { hideAgentSelectorIfEmpty: true, disableInlineCompletion: true } }` overwrites
+     *    `disableInlineCompletion` back to `true`. We strip `disableInlineCompletion` from the
+     *    `userCohort: ["external"]` `applyFirst` rule and refresh `ana`'s `Rka` feature cache.
+     * 2. Backend `(*Server).GetInputCompletion` gate in `language_server.exe`: checks
+     *    `s.config.EnvironmentConfig.IsGoogleEnvironment` and returns `{}` when `false`. We wrap
+     *    `agentService.getAgentInputCompletion` on `kB.Provider` so that whenever the backend
+     *    returns an empty response, our local context-aware completion engine provides instant
+     *    inline ghost-text suggestions for `<zkb />`.
+     */
+    function enableNativeInlineAutocomplete() {
+      const probeEl =
+        document.querySelector('[data-testid="agent-input-box"] [data-lexical-editor="true"]') ||
+        document.querySelector('[data-testid="agent-input-box"]') ||
+        document.querySelector('.agy-shell');
+      if (!probeEl) return;
+
+      let fiber = getReactFiber(probeEl);
+      let tkaValue = null;
+      let anaFiber = null;
+      let agentService = null;
+      let unbFiber = null;
+      let zkbDisabled = null;
+
+      while (fiber) {
+        const props = fiber.memoizedProps;
+        if (props && typeof props === 'object') {
+          if (
+            unbFiber === null &&
+            'lexicalRef' in props &&
+            'handleEnter' in props &&
+            'slashCommandItems' in props
+          ) {
+            unbFiber = fiber;
+          }
+          if (
+            !tkaValue &&
+            props.value &&
+            typeof props.value === 'object' &&
+            props.value.config &&
+            props.value.getCache instanceof Map &&
+            typeof props.value.get === 'function'
+          ) {
+            tkaValue = props.value;
+          }
+          if (
+            !anaFiber &&
+            props.featureManagerV2 &&
+            typeof props.featureManagerV2 === 'object' &&
+            'userCohort' in props
+          ) {
+            anaFiber = fiber;
+          }
+          if (
+            !agentService &&
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.getAgentInputCompletion === 'function'
+          ) {
+            agentService = props.value;
+          }
+        }
+        fiber = fiber.return;
+      }
+
+      // 1. Wrap `agentService.getAgentInputCompletion` on `kB.Provider` FIRST so any subsequent
+      //    re-render of `<zkb />` destructures the wrapped function via `lB()`.
+      if (agentService && !agentService._agyAutocompleteWrapped) {
+        const origGetCompletion = agentService.getAgentInputCompletion.bind(agentService);
+        agentService._agyAutocompleteWrapped = true;
+        agentService.getAgentInputCompletion = async function (req, opts) {
+          let res = null;
+          try {
+            res = await origGetCompletion(req, opts);
+          } catch {}
+          if (res && typeof res.replacement === 'string' && res.replacement.length > 0) {
+            return res;
+          }
+          if (opts && opts.signal && opts.signal.aborted) {
+            return res || {};
+          }
+          const replacement = computeLocalInputCompletion(req);
+          if (!replacement) {
+            return res || {};
+          }
+          return {
+            ...(res && typeof res === 'object' ? res : {}),
+            completionId: (req && req.completionId) || '',
+            replacement,
+            startOffset: req.cursor,
+            endOffset: req.cursor
+          };
+        };
+      }
+
+      // 2. Remove `disableInlineCompletion` from `inputComponent.applyFirst`'s `userCohort: ["external"]`
+      //    rule so `applyAll`'s `customFlag: "enable-input-autocomplete"` rule is no longer overwritten.
+      let configPatched = false;
+      const patchInputComponentConfig = (icConfig) => {
+        if (!icConfig || typeof icConfig !== 'object') return;
+        if (Array.isArray(icConfig.applyFirst)) {
+          for (let i = 0; i < icConfig.applyFirst.length; i++) {
+            const rule = icConfig.applyFirst[i];
+            if (rule && rule.feature && 'disableInlineCompletion' in rule.feature) {
+              delete rule.feature.disableInlineCompletion;
+              configPatched = true;
+            }
+          }
+        }
+      };
+
+      if (tkaValue && tkaValue.config) {
+        patchInputComponentConfig(tkaValue.config.inputComponent);
+      }
+      if (anaFiber && anaFiber.memoizedProps && anaFiber.memoizedProps.featureManagerV2) {
+        const fm = anaFiber.memoizedProps.featureManagerV2;
+        if (fm.features) patchInputComponentConfig(fm.features.inputComponent);
+        if (fm.platformComponents) patchInputComponentConfig(fm.platformComponents.inputComponent);
+      }
+
+      if (tkaValue && tkaValue.getCache instanceof Map) {
+        if (configPatched) {
+          tkaValue.getCache.delete('inputComponent');
+          if (tkaValue.baselineCache instanceof Map) {
+            tkaValue.baselineCache.delete('inputComponent');
+          }
+        }
+        const evaluatedIc = tkaValue.get('inputComponent');
+        if (evaluatedIc && typeof evaluatedIc === 'object' && isInputAutocompleteFlagEnabled()) {
+          if (evaluatedIc.disableInlineCompletion === true) {
+            evaluatedIc.disableInlineCompletion = false;
+            configPatched = true;
+          }
+        }
+      }
+
+      // 3. Check if any mounted `<zkb />` inside `Unb` still has `disabled: true` while
+      //    `enable-input-autocomplete` is enabled; if so, trigger a state bump on `ana` (or `Unb`)
+      //    so `<zkb />` re-renders with `disabled: false` and our wrapped `getAgentInputCompletion`.
+      if (unbFiber && isInputAutocompleteFlagEnabled() && !unbFiber.memoizedProps.disabled) {
+        const stack = [unbFiber.child];
+        let steps = 0;
+        while (stack.length > 0 && steps < 60) {
+          const node = stack.pop();
+          if (!node) continue;
+          steps++;
+          if (node.sibling) stack.push(node.sibling);
+          if (node.child) stack.push(node.child);
+          const p = node.memoizedProps;
+          if (
+            p &&
+            typeof p === 'object' &&
+            'disabled' in p &&
+            'cascadeId' in p &&
+            Object.keys(p).length <= 3
+          ) {
+            zkbDisabled = Boolean(p.disabled);
+            break;
+          }
+        }
+      }
+
+      if ((configPatched || zkbDisabled === true) && isInputAutocompleteFlagEnabled()) {
+        if (anaFiber && !anaFiber._agyAutocompleteBumped) {
+          let hook = anaFiber.memoizedState;
+          while (hook) {
+            if (
+              typeof hook.memoizedState === 'number' &&
+              hook.queue &&
+              typeof hook.queue.dispatch === 'function'
+            ) {
+              anaFiber._agyAutocompleteBumped = true;
+              if (anaFiber.alternate) anaFiber.alternate._agyAutocompleteBumped = true;
+              try {
+                hook.queue.dispatch((prev) => (typeof prev === 'number' ? prev + 1 : 1));
+              } catch {}
+              break;
+            }
+            hook = hook.next;
+          }
+        }
+        if (unbFiber && !unbFiber._agyAutocompleteBumped) {
+          const firstHook = unbFiber.memoizedState;
+          if (
+            firstHook &&
+            typeof firstHook.memoizedState === 'boolean' &&
+            firstHook.queue &&
+            typeof firstHook.queue.dispatch === 'function'
+          ) {
+            unbFiber._agyAutocompleteBumped = true;
+            if (unbFiber.alternate) unbFiber.alternate._agyAutocompleteBumped = true;
+            const cur = firstHook.memoizedState;
+            try {
+              firstHook.queue.dispatch(!cur);
+              requestAnimationFrame(() => {
+                try {
+                  firstHook.queue.dispatch(cur);
+                } catch {}
+              });
+            } catch {}
+          }
+        }
+      }
+    }
+
     function runMainWorldPass() {
       injectOpenInExplorerMenuItem();
       mountUsageLimitPill();
       syncVoiceAgentSwitchButtons();
       syncFinishedConversationsToTop();
       ensureContextIndicatorPrefEnabled();
+      enableNativeInlineAutocomplete();
     }
 
     let rafId = null;

@@ -1,6 +1,6 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.8.7-blue)
+![Version](https://img.shields.io/badge/version-1.8.8-blue)
 ![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.1%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
@@ -110,7 +110,7 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.8.7"` | Semantic version of the patch payload. |
+| `version` | `string` | `"1.8.8"` | Semantic version of the patch payload. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
@@ -144,6 +144,7 @@ When Antigravity Desktop installs an update, the installer replaces `resources/a
 
 | Version | Highlights |
 | :--- | :--- |
+| `1.8.8` | Fixed `enable-input-autocomplete` on external desktop builds by bypassing the `applyFirst` (`userCohort: "external"`) rule that overwrote `applyAll`'s `disableInlineCompletion: false` in `oka()`, and wrapped `agentService.getAgentInputCompletion` with a local context-aware ghost-text completion fallback when `language_server.exe`'s `GetInputCompletion` returns `{}` due to `IsGoogleEnvironment === false`. |
 | `1.8.7` | Verified compatibility with Antigravity Desktop `2.29.1`, enabled curated feature flags by default (`enable-voice-remote` for Antigravity Live on cloud projects, `enable-context-usage-indicator` with `contextUsageIndicatorEnabled`, `enable-resource-manager`, `enable-conversation-navigator`, `enable-conversation-navigator-chapter-titles`, `enable-input-autocomplete`, `markdown-table-v2`, and `enable-developer-mode`), and hardened the post-update auto-repatcher hook on `will-quit` when a staged update is pending. |
 | `1.8.6` | Pinned `%APPDATA%\Antigravity\.updaterId` and `autoUpdater.requestHeaders['x-user-staging-id']` to Cohort #1 (`00000000-0000-5000-8000-000000000001`, `0.000000023%` rollout bucket) for immediate day-1 update delivery and added detached post-update auto-repatching. |
 | `1.8.5` | Added middle-click and `Alt+Click` force-refresh with a ring spin animation on the top-right `[data-testid="header-usage-limit-pill"]` Usage Limit pill, and fixed sidebar sorting so newly finished conversations (and cloud conversations missing `lastUserInputTime`) stay at the top of the `Idle` list instead of dropping to the bottom. |
