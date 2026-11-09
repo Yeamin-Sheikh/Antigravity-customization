@@ -1964,9 +1964,9 @@
               status === 'CASCADE_RUN_STATUS_RUNNING' ||
               status === 'CASCADE_RUN_STATUS_BUSY' ||
               status === 'CASCADE_RUN_STATUS_CANCELING' ||
-              status === 1 ||
               status === 2 ||
               status === 3 ||
+              status === 4 ||
               hasWaiting)
         );
 
@@ -3295,11 +3295,12 @@
             if (trajSum) {
               const s = trajSum.status;
               if (
-                trajSum.notFullyIdle ||
                 s === 'CASCADE_RUN_STATUS_RUNNING' ||
+                s === 'CASCADE_RUN_STATUS_CANCELING' ||
                 s === 'CASCADE_RUN_STATUS_BUSY' ||
-                s === 1 ||
-                s === 2
+                s === 2 ||
+                s === 3 ||
+                s === 4
               ) {
                 isRunning = true;
               }
@@ -3322,7 +3323,7 @@
         }
 
         const isDisabled = Boolean(
-          !conversationId || isCompacting || isRunning || isCompacted || !hasConvoTokens
+          !conversationId || isCompacting || isRunning || !hasConvoTokens
         );
 
         let container = panel.querySelector('[data-testid="' + COMPACT_CONTAINER_TEST_ID + '"]');
