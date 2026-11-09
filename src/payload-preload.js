@@ -2504,8 +2504,30 @@
      */
     const COMPACT_CONTAINER_TEST_ID = 'context-usage-compact-container';
     const COMPACT_BUTTON_TEST_ID = 'context-usage-compact-button';
+    const CONTEXT_LIMIT_SELECTOR_TEST_ID = 'context-usage-limit-selector';
+    const CONTEXT_LIMIT_OPTION_TEST_ID = 'context-usage-limit-option';
+    const CONTEXT_LIMIT_STORAGE_KEY = 'agy.contextWindowLimit.v1';
+    const CONTEXT_LIMIT_TIERS = [
+      {
+        limit: 256000,
+        label: '256K',
+        title: '256,000 tokens (Default — balanced speed, accuracy, and quota efficiency)'
+      },
+      {
+        limit: 500000,
+        label: '500K',
+        title: '500,000 tokens (Extended context for multi-file refactoring and large diffs)'
+      },
+      {
+        limit: 1000000,
+        label: '1M',
+        title: '1,000,000 tokens (Maximum hardware context for whole-repository and long-form analysis)'
+      }
+    ];
+
     let cachedAgentService = null;
     let cachedOptimisticTrajectory = null;
+    let cachedTrajectoriesContext = null;
     let lastGlobalCascadeConfig = null;
     const lastCascadeConfigByConvo = new Map();
     const lastCustomAgentSpecByConvo = new Map();
@@ -2513,10 +2535,121 @@
     const compactErrorByConvo = new Map();
 
     /**
+     * Reads the user's selected context window compaction threshold from `localStorage`
+     * (`256000` default, `500000`, or `1000000`).
+     */
+    function getConfiguredContextWindowLimit() {
+      try {
+        if (!window.localStorage) return 256000;
+        const raw = window.localStorage.getItem(CONTEXT_LIMIT_STORAGE_KEY);
+        const parsed = Number(raw);
+        if (parsed === 256000 || parsed === 500000 || parsed === 1000000) {
+          return parsed;
+        }
+      } catch {}
+      return 256000;
+    }
+
+    /**
+     * Persists the user's selected context window compaction threshold (`256000`, `500000`, or `1000000`)
+     * and immediately synchronizes all active conversation state providers and UI panels.
+     */
+    function setConfiguredContextWindowLimit(limit) {
+      if (limit !== 256000 && limit !== 500000 && limit !== 1000000) {
+        return;
+      }
+      try {
+        if (window.localStorage) {
+          window.localStorage.setItem(CONTEXT_LIMIT_STORAGE_KEY, String(limit));
+        }
+      } catch {}
+      syncContextWindowLimitToActiveConversations(cachedTrajectoriesContext);
+      customizeContextUsagePanel();
+      updateUsageLimitPillUI();
+    }
+
+    /**
+     * Applies `targetLimit` (`256000`, `500000`, or `1000000`) to `state.contextWindowUsage.maxContextTokens`
+     * while preserving `@bufbuild/protobuf` prototype and `$typeName`. Returns `state` unchanged
+     * if `maxContextTokens` already matches `targetLimit`.
+     */
+    function applyContextWindowLimitToState(state, targetLimit) {
+      if (
+        !state ||
+        typeof state !== 'object' ||
+        !state.contextWindowUsage ||
+        typeof state.contextWindowUsage !== 'object'
+      ) {
+        return state;
+      }
+      if (state.contextWindowUsage.maxContextTokens === targetLimit) {
+        return state;
+      }
+      const origUsage = state.contextWindowUsage;
+      const proto = Object.getPrototypeOf(origUsage);
+      const nextUsage = Object.assign(
+        proto ? Object.create(proto) : {},
+        origUsage,
+        { maxContextTokens: targetLimit }
+      );
+      return {
+        ...state,
+        contextWindowUsage: nextUsage
+      };
+    }
+
+    /**
+     * Wraps `provider.setState` on each loaded conversation provider in `PB.Provider` (`TVa`)
+     * and synchronizes `contextWindowUsage.maxContextTokens` to `getConfiguredContextWindowLimit()`
+     * so React's `useSyncExternalStore` (`QB` -> `Rl` -> `Vpc` -> `Upc`) immediately updates both
+     * `[data-testid="context-usage-indicator"]` and `[data-testid="context-usage-panel"]`.
+     */
+    function syncContextWindowLimitToActiveConversations(trajectoriesCtx) {
+      const ctx = trajectoriesCtx || cachedTrajectoriesContext;
+      if (!ctx || typeof ctx.getAgentStates !== 'function') return;
+      cachedTrajectoriesContext = ctx;
+
+      let statesMap = null;
+      try {
+        statesMap = ctx.getAgentStates();
+      } catch {}
+      if (!statesMap || typeof statesMap.entries !== 'function') return;
+
+      const targetLimit = getConfiguredContextWindowLimit();
+      for (const [, entry] of statesMap.entries()) {
+        const provider = entry && entry.provider;
+        if (
+          !provider ||
+          typeof provider.getState !== 'function' ||
+          typeof provider.setState !== 'function'
+        ) {
+          continue;
+        }
+        if (!provider._agySetStateWrapped) {
+          provider._agySetStateWrapped = true;
+          const origSetState = provider.setState.bind(provider);
+          provider.setState = function (nextState) {
+            return origSetState(
+              applyContextWindowLimitToState(nextState, getConfiguredContextWindowLimit())
+            );
+          };
+        }
+        try {
+          const curState = provider.getState();
+          const updatedState = applyContextWindowLimitToState(curState, targetLimit);
+          if (updatedState !== curState) {
+            provider.setState(updatedState);
+          }
+        } catch {}
+      }
+    }
+
+    /**
      * Clones a `CascadeConfig` object without `$typeName` on the outer `CascadeConfig`,
-     * `CascadePlannerConfig`, and `Experiments` wrappers so `@bufbuild/protobuf`'s `$b()`
-     * factory constructs genuine protobuf message instances with
-     * `plannerConfig.experiments.values["enable-compact-slash-command"] = true`.
+     * `CascadePlannerConfig`, `Experiments`, and `CheckpointConfig` wrappers so `@bufbuild/protobuf`'s
+     * `$b()` factory constructs genuine protobuf message instances with:
+     * - `plannerConfig.experiments.values["enable-compact-slash-command"] = true`
+     * - `checkpointConfig.maxTokenLimit = getConfiguredContextWindowLimit()` (`256000`, `500000`, or `1000000`)
      */
     function buildCascadeConfigWithCompactExperiment(baseCfg) {
       const rawCfg = {};
@@ -2553,13 +2686,25 @@
       };
       rawPlanner.experiments = rawExp;
       rawCfg.plannerConfig = rawPlanner;
+
+      const rawCheckpoint = {};
+      if (rawCfg.checkpointConfig && typeof rawCfg.checkpointConfig === 'object') {
+        const cpKeys = Object.keys(rawCfg.checkpointConfig);
+        for (let i = 0; i < cpKeys.length; i++) {
+          const k = cpKeys[i];
+          if (k !== '$typeName') rawCheckpoint[k] = rawCfg.checkpointConfig[k];
+        }
+      }
+      rawCheckpoint.maxTokenLimit = getConfiguredContextWindowLimit();
+      rawCfg.checkpointConfig = rawCheckpoint;
+
       return rawCfg;
     }
 
     /**
-     * Wraps `agentService` (`kB.Provider`) methods so `enable-compact-slash-command: true` is
-     * always present in `CascadeConfig.PlannerConfig.Experiments.Values` for `sendUserCascadeMessage`,
-     * `getSlashCommands`, `startCascade`, and `sendAllQueuedMessages`.
+     * Wraps `agentService` (`kB.Provider`) methods so `enable-compact-slash-command: true` and
+     * `checkpointConfig.maxTokenLimit` are always present on `CascadeConfig` for
+     * `sendUserCascadeMessage`, `getSlashCommands`, and `sendAllQueuedMessages`.
      */
     function ensureAgentServiceCompactWrapped(agentService) {
       if (!agentService || typeof agentService !== 'object') return;
@@ -2571,7 +2716,7 @@
         const origSend = agentService.sendUserCascadeMessage.bind(agentService);
         agentService.sendUserCascadeMessage = async function (req, ...rest) {
           if (req && typeof req === 'object') {
-            if (req.cascadeConfig) {
+            if (req.cascadeConfig && req.cascadeConfig.$typeName === 'exa.cortex_pb.CascadeConfig') {
               lastGlobalCascadeConfig = req.cascadeConfig;
               if (req.cascadeId) {
                 lastCascadeConfigByConvo.set(req.cascadeId, req.cascadeConfig);
@@ -2597,7 +2742,7 @@
         const origGetSlash = agentService.getSlashCommands.bind(agentService);
         agentService.getSlashCommands = async function (req, ...rest) {
           if (req && typeof req === 'object') {
-            if (req.cascadeConfig) {
+            if (req.cascadeConfig && req.cascadeConfig.$typeName === 'exa.cortex_pb.CascadeConfig') {
               lastGlobalCascadeConfig = req.cascadeConfig;
               if (req.cascadeId) {
                 lastCascadeConfigByConvo.set(req.cascadeId, req.cascadeConfig);
@@ -2606,31 +2751,16 @@
             if (req.customAgentSpec && req.cascadeId) {
               lastCustomAgentSpecByConvo.set(req.cascadeId, req.customAgentSpec);
             }
+            const baseCfg =
+              req.cascadeConfig ||
+              (req.cascadeId && lastCascadeConfigByConvo.get(req.cascadeId)) ||
+              lastGlobalCascadeConfig;
             req = {
               ...req,
-              cascadeConfig: buildCascadeConfigWithCompactExperiment(req.cascadeConfig)
+              cascadeConfig: buildCascadeConfigWithCompactExperiment(baseCfg)
             };
           }
           return origGetSlash(req, ...rest);
-        };
-      }
-
-      if (typeof agentService.startCascade === 'function') {
-        const origStart = agentService.startCascade.bind(agentService);
-        agentService.startCascade = async function (req, ...rest) {
-          if (req && typeof req === 'object') {
-            if (req.cascadeConfig) {
-              lastGlobalCascadeConfig = req.cascadeConfig;
-              if (req.cascadeId) {
-                lastCascadeConfigByConvo.set(req.cascadeId, req.cascadeConfig);
-              }
-            }
-            req = {
-              ...req,
-              cascadeConfig: buildCascadeConfigWithCompactExperiment(req.cascadeConfig)
-            };
-          }
-          return origStart(req, ...rest);
         };
       }
 
@@ -2743,6 +2873,16 @@
           ) {
             cachedOptimisticTrajectory = props.value;
           }
+          if (
+            !cachedTrajectoriesContext &&
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.getAgentStates === 'function' &&
+            typeof props.value.peek === 'function' &&
+            typeof props.value.listen === 'function'
+          ) {
+            cachedTrajectoriesContext = props.value;
+          }
         }
         harvestCascadeConfigFromFiberHooks(fiber);
         fiber = fiber.return;
@@ -2750,6 +2890,9 @@
 
       if (agentService) {
         ensureAgentServiceCompactWrapped(agentService);
+      }
+      if (cachedTrajectoriesContext) {
+        syncContextWindowLimitToActiveConversations(cachedTrajectoriesContext);
       }
 
       // 1. Wrap `agentService.getAgentInputCompletion` on `kB.Provider` FIRST so any subsequent
@@ -3114,6 +3257,15 @@
               optimisticTrajectory = props.value;
               cachedOptimisticTrajectory = optimisticTrajectory;
             }
+            if (
+              props.value &&
+              typeof props.value === 'object' &&
+              typeof props.value.getAgentStates === 'function' &&
+              typeof props.value.peek === 'function' &&
+              typeof props.value.listen === 'function'
+            ) {
+              cachedTrajectoriesContext = props.value;
+            }
           }
           const hookedCfg = harvestCascadeConfigFromFiberHooks(fiber);
           if (hookedCfg && !cascadeConfig) {
@@ -3121,6 +3273,10 @@
             customAgentSpec = hookedCfg.customAgentSpec;
           }
           fiber = fiber.return;
+        }
+
+        if (cachedTrajectoriesContext) {
+          syncContextWindowLimitToActiveConversations(cachedTrajectoriesContext);
         }
 
         // Also check Redux `trajectorySummaries` run status for `conversationId`
@@ -3151,9 +3307,7 @@
           } catch {}
         }
 
-        const isCompacting = Boolean(
-          conversationId && (compactingConvoIds.has(conversationId) || (isRunning && compactingConvoIds.size > 0))
-        );
+        const isCompacting = Boolean(conversationId && compactingConvoIds.has(conversationId));
         const isCompacted = Boolean(summary && summary.compactedSinceLastCall && !isCompacting);
         const hasConvoTokens = !summary || summary.conversationTokens > 0;
         const errText = conversationId ? compactErrorByConvo.get(conversationId) : null;
@@ -3172,14 +3326,54 @@
         );
 
         let container = panel.querySelector('[data-testid="' + COMPACT_CONTAINER_TEST_ID + '"]');
+        let selectorGroup = container
+          ? container.querySelector('[data-testid="' + CONTEXT_LIMIT_SELECTOR_TEST_ID + '"]')
+          : null;
         let btn = container
           ? container.querySelector('[data-testid="' + COMPACT_BUTTON_TEST_ID + '"]')
           : null;
 
-        if (!container || !btn) {
+        if (!container || !selectorGroup || !btn) {
+          if (container) {
+            container.remove();
+          }
           container = document.createElement('div');
           container.setAttribute('data-testid', COMPACT_CONTAINER_TEST_ID);
-          container.className = 'pt-1 mt-0.5 border-t border-border/60 flex items-center';
+          container.className = 'pt-2 mt-0.5 border-t border-border/60 flex flex-col gap-2';
+
+          const limitRow = document.createElement('div');
+          limitRow.className = 'flex items-center justify-between gap-2';
+
+          const limitLabel = document.createElement('span');
+          limitLabel.className = 'text-muted-foreground font-medium';
+          limitLabel.textContent = 'Compaction threshold';
+
+          selectorGroup = document.createElement('div');
+          selectorGroup.setAttribute('data-testid', CONTEXT_LIMIT_SELECTOR_TEST_ID);
+          selectorGroup.setAttribute('role', 'group');
+          selectorGroup.setAttribute('aria-label', 'Context window compaction threshold');
+          selectorGroup.className = 'agy-cw-pill-group';
+
+          for (let tIdx = 0; tIdx < CONTEXT_LIMIT_TIERS.length; tIdx++) {
+            const tier = CONTEXT_LIMIT_TIERS[tIdx];
+            const optBtn = document.createElement('button');
+            optBtn.type = 'button';
+            optBtn.setAttribute('data-testid', CONTEXT_LIMIT_OPTION_TEST_ID);
+            optBtn.setAttribute('data-limit', String(tier.limit));
+            optBtn.className = 'agy-cw-pill-btn tabular-nums';
+            optBtn.textContent = tier.label;
+            optBtn.title = tier.title;
+            optBtn.setAttribute('aria-label', tier.title);
+            optBtn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setConfiguredContextWindowLimit(tier.limit);
+            });
+            selectorGroup.appendChild(optBtn);
+          }
+
+          limitRow.appendChild(limitLabel);
+          limitRow.appendChild(selectorGroup);
 
           btn = document.createElement('button');
           btn.type = 'button';
@@ -3195,8 +3389,21 @@
             void triggerConversationCompaction(cid, btn._agyPanelContext);
           });
 
+          container.appendChild(limitRow);
           container.appendChild(btn);
           panel.appendChild(container);
+        }
+
+        const activeLimit = getConfiguredContextWindowLimit();
+        const optionBtns = selectorGroup.querySelectorAll('[data-testid="' + CONTEXT_LIMIT_OPTION_TEST_ID + '"]');
+        for (let bIdx = 0; bIdx < optionBtns.length; bIdx++) {
+          const optBtn = optionBtns[bIdx];
+          const isSelected = Number(optBtn.getAttribute('data-limit')) === activeLimit;
+          const activeStr = isSelected ? 'true' : 'false';
+          if (optBtn.getAttribute('data-active') !== activeStr) {
+            optBtn.setAttribute('data-active', activeStr);
+            optBtn.setAttribute('aria-pressed', activeStr);
+          }
         }
 
         btn._agyPanelContext = {
@@ -3416,6 +3623,39 @@
       }
       .agy-compact-spinner {
         animation: agy-compact-spin 0.75s linear infinite;
+      }
+
+      /* Context window 256K / 500K / 1M segmented selector pill */
+      .agy-cw-pill-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        padding: 2px;
+        border-radius: 6px;
+        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+        background-color: var(--muted, rgba(255, 255, 255, 0.05));
+      }
+      .agy-cw-pill-btn {
+        border: none;
+        background: transparent;
+        color: var(--muted-foreground, #a1a1aa);
+        font-size: 11px;
+        line-height: 14px;
+        font-weight: 500;
+        padding: 2px 7px;
+        border-radius: 4px;
+        cursor: pointer;
+        user-select: none;
+        outline: none;
+        transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+      }
+      .agy-cw-pill-btn:hover {
+        color: var(--foreground, #f4f4f5);
+      }
+      .agy-cw-pill-btn[data-active="true"] {
+        background-color: var(--secondary, rgba(255, 255, 255, 0.14));
+        color: var(--foreground, #f4f4f5);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
       }
 
       /* Native-matched floating tooltip */
@@ -4206,14 +4446,15 @@
    * Sets up the DOM observer and initial state synchronization.
    */
   function initSidebarToggleMod() {
-    if (g.document?.documentElement) {
+    if (g.document?.documentElement && typeof g.document.documentElement.setAttribute === 'function') {
       g.document.documentElement.setAttribute(ATTR_COLLAPSED, String(isCollapsed));
     }
 
     try {
-      if (g.localStorage) {
+      const ls = g.localStorage || (g.window && g.window.localStorage);
+      if (ls) {
         const storageKey = 'jetski.developer.customFlagOverrides';
-        const raw = g.localStorage.getItem(storageKey);
+        const raw = ls.getItem(storageKey);
         let current = {};
         if (raw) {
           try {
@@ -4244,7 +4485,7 @@
           }
         }
         if (changed) {
-          g.localStorage.setItem(storageKey, JSON.stringify(current));
+          ls.setItem(storageKey, JSON.stringify(current));
         }
       }
     } catch {}

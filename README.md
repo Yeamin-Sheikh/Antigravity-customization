@@ -1,6 +1,6 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.8.9-blue)
+![Version](https://img.shields.io/badge/version-1.9.0-blue)
 ![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.1%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
@@ -23,7 +23,7 @@ Zero-dependency Electron ASAR binary patcher and UI customization suite for Goog
 | Side-panel layout fix | `[data-side-panel-focus-scope="true"] > div[data-active-tab-id]` | None | Scopes window-control right padding strictly to the outer side-panel tab header so inner tab content wrappers (`VHc`) never render a blank 222px right column. |
 | Changelog menu item | `[data-testid="title-menu-bar-option"]` | None | Injects a flush `Changelog` button directly below `Version 2.29.0` inside the `Antigravity` top-bar dropdown menu that opens `https://antigravity.google/docs/changelog` via `shell:open-external`. |
 | Day-1 updater rollout & auto-repatch | `x-user-staging-id` / `before-quit-for-update` / `will-quit` | None | Pins `%APPDATA%\Antigravity\.updaterId` and `autoUpdater.requestHeaders` to Cohort #1 (`0.000000023%` rollout bucket) so staged updates (such as 10% rollouts) arrive immediately on day 1, and spawns a background re-patcher when installing updates so customizations persist across app upgrades. |
-| Context window Compact button | `[data-testid="context-usage-compact-button"]` | `/compact` | Removes the redundant `Usage` section inside `[data-testid="context-usage-panel"]`, injects `enable-compact-slash-command` into `cascadeConfig.plannerConfig.experiments` so `prehooks.NewContextSummaryHook` is active in `language_server.exe`, and adds a native-styled `Compact` button inside the `Context window` header that dispatches `/compact` (`CHECKPOINT` compaction) on click. |
+| Context window selector & Compact button | `[data-testid="context-usage-limit-selector"]` / `[data-testid="context-usage-compact-button"]` | `/compact` | Removes the redundant `Usage` section inside `[data-testid="context-usage-panel"]`, adds a segmented `256K / 500K / 1M` compaction threshold selector pill that updates both `CheckpointConfig.maxTokenLimit` in `language_server.exe` and `contextWindowUsage.maxContextTokens` in `PB.Provider`, injects `enable-compact-slash-command` into `cascadeConfig.plannerConfig.experiments` so `prehooks.NewContextSummaryHook` is active, and adds a native-styled `Compact context` button that dispatches `/compact` (`CHECKPOINT` compaction) on click. |
 | Curated feature flags & Developer tab | `jetski.developer.customFlagOverrides` | None | Enables the live context usage indicator next to the send button (`enable-context-usage-indicator`), the `/compact` slash command (`enable-compact-slash-command`), the `Running` resource manager tab in Settings (`enable-resource-manager`), the floating conversation step timeline navigator (`enable-conversation-navigator` + `enable-conversation-navigator-chapter-titles`), inline ghost-text prompt autocomplete (`enable-input-autocomplete`), upgraded markdown tables (`markdown-table-v2`), and the `Developer` settings tab (`enable-developer-mode`). |
 
 ---
@@ -111,7 +111,7 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.8.9"` | Semantic version of the patch payload. |
+| `version` | `string` | `"1.9.0"` | Semantic version of the patch payload. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
