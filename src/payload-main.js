@@ -166,6 +166,30 @@
       }
     });
 
+    const bindMainReloadFallback = (wc) => {
+      if (!wc || wc._agyReloadFallbackBound) return;
+      wc._agyReloadFallbackBound = true;
+      wc.on('before-input-event', (event, input) => {
+        try {
+          if (!input || input.type !== 'keyDown') return;
+          const key = String(input.key || '').toLowerCase();
+          const isMod = process.platform === 'darwin' ? input.meta : input.control;
+          if (key === 'f5') {
+            event.preventDefault();
+            if (input.shift || isMod) {
+              wc.reloadIgnoringCache();
+            } else {
+              wc.reload();
+            }
+          } else if (isMod && input.shift && !input.alt && key === 'r') {
+            event.preventDefault();
+            wc.reloadIgnoringCache();
+          }
+        } catch {}
+      });
+    };
+    app.on('web-contents-created', (_e, wc) => bindMainReloadFallback(wc));
+
     const asarFilePath = path.resolve(__dirname, '..');
 
     // Ensure the updater staging ID is pinned to Cohort #1 (0.000000023% rollout bucket)

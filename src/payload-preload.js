@@ -3451,6 +3451,14 @@
       ensureContextIndicatorPrefEnabled();
       enableNativeInlineAutocomplete();
       customizeContextUsagePanel();
+      const runningEmptyPath = document.querySelector('[data-testid="running-empty"] > svg > path');
+      if (runningEmptyPath && !runningEmptyPath.hasAttribute('data-agy-task-alt')) {
+        runningEmptyPath.setAttribute('data-agy-task-alt', 'true');
+        runningEmptyPath.setAttribute(
+          'd',
+          'M480.07-100q-78.84,0-148.2-29.92T211.18-211.13T129.93-331.76T100-479.93t29.92-148.2t81.22-120.68T331.8-830.07T480-860q63.2,0 119.6,19t103.47,53l-43.38,44.38q-38.77-26.69-83.99-41.54T480-800q-133,0-226.5,93.5T160-480t93.5,226.5T480-160t226.5-93.5T800-480q0-21.08-2.77-41.69t-8.31-40.08l48.46-48.84q11,30.85 16.81,63.46T860-480q0,78.85-29.92,148.2T748.87-211.15T628.24-129.93T480.07-100ZM423.23-309.85L267.08-466l42.15-42.15l114,114L817.85-789.38L860-747.23L423.23-309.85Z'
+        );
+      }
     }
 
     let rafId = null;

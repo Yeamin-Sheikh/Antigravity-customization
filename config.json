@@ -1,6 +1,6 @@
 {
   "modName": "antigravity-sidebar-toggle",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "collapsedByDefault": true,
   "shortcutKey": "m",
   "storageKey": "agy.sidebarNavCollapsed.v1",

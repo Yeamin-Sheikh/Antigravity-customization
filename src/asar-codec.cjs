@@ -186,6 +186,25 @@ function stripExistingMarkerBlock(sourceText, marker) {
 }
 
 /**
+ * Compacts JavaScript source for embedding inside `dist/preload.js` in `app.asar` so that
+ * the executable code always finishes well before any cached `targetPreloadSize` ceiling
+ * held in memory by an already-running Electron `asar::Archive` instance on `Ctrl+R`.
+ */
+function compactJsForAsar(code) {
+  return code
+    .replace(/\r\n/g, '\n')
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => (m.includes('AGY_SIDEBAR_NAV_TOGGLE_MOD') ? m : ''))
+    .replace(/^[ \t]*\/\/.*$/gm, '')
+    .replace(/[ \t]+(\r?\n)/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .replace(/([;,{(\[])\n/g, (_m, c) => c);
+}
+
+const DEFAULT_PRELOAD_SLOT_SIZE = 165589;
+const DEFAULT_MAIN_SLOT_SIZE = 35763;
+
+/**
  * Rebuilds the ASAR archive buffer with modified `dist/preload.js` and `dist/main.js` contents,
  * recalculating every packed file's offset, byte size, and 4 MB block SHA-256 integrity hashes.
  */
@@ -211,21 +230,26 @@ function repackAsar(originalBytes, { preloadAppendix, mainAppendix, marker, targ
 
       if (relPath === 'dist/preload.js') {
         const cleanPreload = stripExistingMarkerBlock(content.toString('utf8'), marker);
-        let fullPreloadStr = `${cleanPreload}\n\n${marker}\n${preloadAppendix}\n`;
-        if (typeof targetPreloadSize === 'number' && targetPreloadSize > 0) {
-          if (Buffer.byteLength(fullPreloadStr, 'utf8') > targetPreloadSize) {
-            const compactedAppendix = preloadAppendix.replace(/\n[ ]{2,}/g, '\n ');
-            fullPreloadStr = `${cleanPreload}\n\n${marker}\n${compactedAppendix}\n`;
-          }
-          const curByteLen = Buffer.byteLength(fullPreloadStr, 'utf8');
-          if (curByteLen < targetPreloadSize) {
-            fullPreloadStr += ' '.repeat(targetPreloadSize - curByteLen);
-          }
+        const compactedAppendix = compactJsForAsar(preloadAppendix);
+        let fullPreloadStr = `${cleanPreload}\n\n${marker}\n${compactedAppendix}\n`;
+        const desiredSize =
+          typeof targetPreloadSize === 'number' && targetPreloadSize > 0
+            ? targetPreloadSize
+            : DEFAULT_PRELOAD_SLOT_SIZE;
+        const curByteLen = Buffer.byteLength(fullPreloadStr, 'utf8');
+        if (curByteLen < desiredSize) {
+          fullPreloadStr += ' '.repeat(desiredSize - curByteLen);
         }
         content = Buffer.from(fullPreloadStr, 'utf8');
       } else if (relPath === 'dist/main.js') {
         const cleanMain = stripExistingMarkerBlock(content.toString('utf8'), marker);
-        content = Buffer.from(`${cleanMain}\n\n${marker}\n${mainAppendix}\n`, 'utf8');
+        const compactedMain = compactJsForAsar(mainAppendix);
+        let fullMainStr = `${cleanMain}\n\n${marker}\n${compactedMain}\n`;
+        const curMainLen = Buffer.byteLength(fullMainStr, 'utf8');
+        if (curMainLen < DEFAULT_MAIN_SLOT_SIZE) {
+          fullMainStr += ' '.repeat(DEFAULT_MAIN_SLOT_SIZE - curMainLen);
+        }
+        content = Buffer.from(fullMainStr, 'utf8');
       }
 
       // Recalculate ASAR integrity metadata (4 MB SHA-256 blocks + full file SHA-256)

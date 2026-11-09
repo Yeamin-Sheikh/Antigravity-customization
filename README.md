@@ -1,6 +1,6 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.9.0-blue)
+![Version](https://img.shields.io/badge/version-1.9.1-blue)
 ![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.1%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
@@ -111,7 +111,7 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.9.0"` | Semantic version of the patch payload. |
+| `version` | `string` | `"1.9.1"` | Semantic version of the patch payload. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |

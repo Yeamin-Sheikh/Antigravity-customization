@@ -46,8 +46,10 @@ function loadPayloadsWithConfig(config) {
     marker: config.marker,
     modRootDir: ROOT_DIR
   })};\n`;
+  const livePreloadLoader = `;(()=>{try{const c=globalThis.__AGY_SIDEBAR_MOD_CONFIG__;if(c&&c.modRootDir){const p=require('path').join(c.modRootDir,'src','payload-preload.js'),f=require('fs');if(f.existsSync(p)){require('vm').compileFunction(f.readFileSync(p,'utf8'),['exports','require','module','__filename','__dirname'],{filename:p})(exports,require,module,p,c.modRootDir);globalThis.__AGY_PRELOAD_LIVE_LOADED__=true;}}}catch{}})();\n`;
+  const rawPreloadBody = fs.readFileSync(PRELOAD_PAYLOAD_PATH, 'utf8');
   return {
-    preloadPayload: configBanner + fs.readFileSync(PRELOAD_PAYLOAD_PATH, 'utf8'),
+    preloadPayload: `${configBanner}${livePreloadLoader}if(!globalThis.__AGY_PRELOAD_LIVE_LOADED__){\n${rawPreloadBody}\n}\n`,
     mainPayload: configBanner + fs.readFileSync(MAIN_PAYLOAD_PATH, 'utf8')
   };
 }
