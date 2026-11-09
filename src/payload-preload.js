@@ -2035,11 +2035,78 @@
       }
     }
 
+    function ensureDefaultCustomFlagOverrides() {
+      try {
+        if (!window.localStorage) return;
+        const storageKey = 'jetski.developer.customFlagOverrides';
+        const raw = window.localStorage.getItem(storageKey);
+        let current = {};
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              current = parsed;
+            }
+          } catch {}
+        }
+        const defaultFlags = {
+          'enable-voice-remote': true,
+          'enable-developer-mode': true,
+          'enable-context-usage-indicator': true,
+          'enable-resource-manager': true,
+          'enable-conversation-navigator': true,
+          'enable-conversation-navigator-chapter-titles': true,
+          'enable-input-autocomplete': true,
+          'markdown-table-v2': true
+        };
+        let changed = false;
+        for (const [flagName, defaultVal] of Object.entries(defaultFlags)) {
+          if (typeof current[flagName] !== 'boolean') {
+            current[flagName] = defaultVal;
+            changed = true;
+          }
+        }
+        if (changed) {
+          const nextRaw = JSON.stringify(current);
+          window.localStorage.setItem(storageKey, nextRaw);
+          try {
+            window.dispatchEvent(
+              new StorageEvent('storage', {
+                key: storageKey,
+                oldValue: raw,
+                newValue: nextRaw,
+                storageArea: window.localStorage
+              })
+            );
+          } catch {}
+        }
+      } catch {}
+    }
+
+    ensureDefaultCustomFlagOverrides();
+
+    let hasInitializedContextIndicatorPref = false;
+    function ensureContextIndicatorPrefEnabled() {
+      if (hasInitializedContextIndicatorPref) return;
+      try {
+        if (!cachedServices) ensureCoreContexts();
+        const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
+        if (storageSvc && typeof storageSvc.get === 'function' && typeof storageSvc.store === 'function') {
+          hasInitializedContextIndicatorPref = true;
+          const existing = storageSvc.get('contextUsageIndicatorEnabled');
+          if (existing === undefined || existing === null) {
+            storageSvc.store('contextUsageIndicatorEnabled', 'true');
+          }
+        }
+      } catch {}
+    }
+
     function runMainWorldPass() {
       injectOpenInExplorerMenuItem();
       mountUsageLimitPill();
       syncVoiceAgentSwitchButtons();
       syncFinishedConversationsToTop();
+      ensureContextIndicatorPrefEnabled();
     }
 
     let rafId = null;
@@ -2992,6 +3059,41 @@
     if (g.document?.documentElement) {
       g.document.documentElement.setAttribute(ATTR_COLLAPSED, String(isCollapsed));
     }
+
+    try {
+      if (g.localStorage) {
+        const storageKey = 'jetski.developer.customFlagOverrides';
+        const raw = g.localStorage.getItem(storageKey);
+        let current = {};
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              current = parsed;
+            }
+          } catch {}
+        }
+        let changed = false;
+        for (const [k, v] of [
+          ['enable-voice-remote', true],
+          ['enable-developer-mode', true],
+          ['enable-context-usage-indicator', true],
+          ['enable-resource-manager', true],
+          ['enable-conversation-navigator', true],
+          ['enable-conversation-navigator-chapter-titles', true],
+          ['enable-input-autocomplete', true],
+          ['markdown-table-v2', true]
+        ]) {
+          if (typeof current[k] !== 'boolean') {
+            current[k] = v;
+            changed = true;
+          }
+        }
+        if (changed) {
+          g.localStorage.setItem(storageKey, JSON.stringify(current));
+        }
+      }
+    } catch {}
 
     registerOpenFolderBridgeListener();
     registerKeyboardShortcut();

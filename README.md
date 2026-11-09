@@ -1,7 +1,7 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.8.6-blue)
-![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.0%2B-4f46e5)
+![Version](https://img.shields.io/badge/version-1.8.7-blue)
+![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.1%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
 
@@ -22,7 +22,8 @@ Zero-dependency Electron ASAR binary patcher and UI customization suite for Goog
 | Full Zoom and Reload shortcuts | `window:zoom-*` / `agy-sidebar-toggle:reload-window` | `Ctrl++`, `Ctrl+-`, `Ctrl+0`, `Ctrl+R` | Restores `Ctrl++` / `Ctrl+=` (`Zoom In`), `Ctrl+-` (`Zoom Out`), `Ctrl+0` (`Reset Zoom`), and `Ctrl+R` / `Ctrl+Shift+R` / `F5` (`Reload`), and adds `Reload` plus shortcut labels inside the `View` menu. |
 | Side-panel layout fix | `[data-side-panel-focus-scope="true"] > div[data-active-tab-id]` | None | Scopes window-control right padding strictly to the outer side-panel tab header so inner tab content wrappers (`VHc`) never render a blank 222px right column. |
 | Changelog menu item | `[data-testid="title-menu-bar-option"]` | None | Injects a flush `Changelog` button directly below `Version 2.29.0` inside the `Antigravity` top-bar dropdown menu that opens `https://antigravity.google/docs/changelog` via `shell:open-external`. |
-| Day-1 updater rollout & auto-repatch | `x-user-staging-id` / `before-quit-for-update` | None | Pins `%APPDATA%\Antigravity\.updaterId` and `autoUpdater.requestHeaders` to Cohort #1 (`0.000000023%` rollout bucket) so staged updates (such as 10% rollouts) arrive immediately on day 1, and spawns a background re-patcher when installing updates so customizations persist across app upgrades. |
+| Day-1 updater rollout & auto-repatch | `x-user-staging-id` / `before-quit-for-update` / `will-quit` | None | Pins `%APPDATA%\Antigravity\.updaterId` and `autoUpdater.requestHeaders` to Cohort #1 (`0.000000023%` rollout bucket) so staged updates (such as 10% rollouts) arrive immediately on day 1, and spawns a background re-patcher when installing updates so customizations persist across app upgrades. |
+| Curated feature flags & Developer tab | `jetski.developer.customFlagOverrides` | None | Enables Antigravity Live on cloud projects (`enable-voice-remote`), the live context usage and quota indicator next to the send button (`enable-context-usage-indicator`), the `Running` resource manager tab in Settings (`enable-resource-manager`), the floating conversation step timeline navigator (`enable-conversation-navigator` + `enable-conversation-navigator-chapter-titles`), inline ghost-text prompt autocomplete (`enable-input-autocomplete`), upgraded markdown tables (`markdown-table-v2`), and the `Developer` settings tab (`enable-developer-mode`). |
 
 ---
 
@@ -109,7 +110,7 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.8.5"` | Semantic version of the patch payload. |
+| `version` | `string` | `"1.8.7"` | Semantic version of the patch payload. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
@@ -143,6 +144,8 @@ When Antigravity Desktop installs an update, the installer replaces `resources/a
 
 | Version | Highlights |
 | :--- | :--- |
+| `1.8.7` | Verified compatibility with Antigravity Desktop `2.29.1`, enabled curated feature flags by default (`enable-voice-remote` for Antigravity Live on cloud projects, `enable-context-usage-indicator` with `contextUsageIndicatorEnabled`, `enable-resource-manager`, `enable-conversation-navigator`, `enable-conversation-navigator-chapter-titles`, `enable-input-autocomplete`, `markdown-table-v2`, and `enable-developer-mode`), and hardened the post-update auto-repatcher hook on `will-quit` when a staged update is pending. |
+| `1.8.6` | Pinned `%APPDATA%\Antigravity\.updaterId` and `autoUpdater.requestHeaders['x-user-staging-id']` to Cohort #1 (`00000000-0000-5000-8000-000000000001`, `0.000000023%` rollout bucket) for immediate day-1 update delivery and added detached post-update auto-repatching. |
 | `1.8.5` | Added middle-click and `Alt+Click` force-refresh with a ring spin animation on the top-right `[data-testid="header-usage-limit-pill"]` Usage Limit pill, and fixed sidebar sorting so newly finished conversations (and cloud conversations missing `lastUserInputTime`) stay at the top of the `Idle` list instead of dropping to the bottom. |
 | `1.8.4` | Removed the duplicate Voice Agent switch button from `[data-testid="voice-dock"]` when the composer footer is present, and automatically lifted `[data-testid="voice-dock"]` above the composer box (`ResizeObserver` + React state sync) so it never covers `Turbo` or the composer controls. |
 | `1.8.3` | Restored the other 2 model quota buckets (Claude / other non-Gemini 5-hour and weekly limits) inside the `#agy-usage-limit-popover` hover/click breakdown popover while keeping the top-right `[data-testid="header-usage-limit-pill"]` strictly locked to Gemini's 5-hour and 7-day limits, and widened `#agy-usage-limit-popover` to `300px` so row titles fit without ellipsis truncation. |
