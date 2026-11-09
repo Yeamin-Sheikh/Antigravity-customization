@@ -24,12 +24,17 @@
  *    thread tied to a local project folder on disk.
  * 5. Mounts an always-visible `Usage Limit` pill (`[data-testid="header-usage-limit-pill"]`)
  *    directly to the left of the top-right 3-dot button and `Open IDE` toolbar, displaying live
- *    remaining quota percentage, reset countdown, and a detailed click/hover breakdown popover.
+ *    remaining quota percentage, reset countdown, a detailed click/hover breakdown popover, and
+ *    instant middle-click / `Alt+Click` force-refresh with a ring spin indicator.
  * 6. Mounts a one-click Voice Agent switch button (`[data-testid="agy-voice-switch-here-button"]`)
- *    in the active conversation's composer bar (and `[data-testid="agy-voice-dock-switch-here"]`
- *    on the floating voice dock) whenever a Voice Agent session is active in another conversation
- *    thread, allowing the user to cancel the previous thread's voice session and start Voice Agent
- *    mode in the current thread with a single click.
+ *    in the active conversation's composer bar (and lifts `[data-testid="voice-dock"]` above the
+ *    composer card) whenever a Voice Agent session is active in another conversation thread,
+ *    allowing the user to cancel the previous thread's voice session and start Voice Agent mode
+ *    in the current thread with a single click.
+ * 7. Keeps newly finished conversations (and cloud/background-updated conversations) at the top
+ *    of the sidebar `Idle` list by syncing `lastUserInputTime` to the completion/modification
+ *    timestamp via Redux (`trajectorySummaries/applyOptimisticLastUserInputTime`) and prepending
+ *    to `projectsConversationOrder` when custom sort is active.
  */
 ;(() => {
   'use strict';
@@ -321,6 +326,10 @@
 
     let cachedReduxStore = null;
     let cachedServices = null;
+    let reduxStoreSubscribed = false;
+    let isSyncingConversationOrder = false;
+    let lastProcessedSummariesRef = null;
+    const activeConversationIds = new Set();
     let lastClickedKebabCascadeId = null;
     let quotaGroupsCache = null;
     let quotaFetchInFlight = null;
@@ -1176,7 +1185,7 @@
       let html =
         '<div class="agy-up-header">' +
         '<span class="agy-up-title">Usage Limits</span>' +
-        '<button type="button" class="agy-up-refresh" data-action="refresh-quota" title="Refresh usage limits">Refresh</button>' +
+        '<button type="button" class="agy-up-refresh" data-action="refresh-quota" title="Refresh usage limits (or middle-click / Alt+click pill)">Refresh</button>' +
         '</div>';
 
       if (summary.rows.length > 0) {
@@ -1336,7 +1345,32 @@
     }
 
     /**
+     * Forces an immediate live quota fetch (`fetchQuotaGroups(true)`) with a brief spin animation
+     * on the pill's SVG progress rings, without toggling or pinning the breakdown popover.
+     */
+    function triggerPillQuotaRefresh(anchorBtn) {
+      const pills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+      for (let i = 0; i < pills.length; i++) {
+        pills[i].setAttribute('data-refreshing', 'true');
+      }
+      const minSpinDelay = new Promise((resolve) => setTimeout(resolve, 450));
+      Promise.all([fetchQuotaGroups(true), minSpinDelay]).finally(() => {
+        const currentPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+        for (let i = 0; i < currentPills.length; i++) {
+          currentPills[i].removeAttribute('data-refreshing');
+          currentPills[i].removeAttribute('data-usage-sig');
+        }
+        updateUsageLimitPillUI();
+        const popover = document.getElementById(USAGE_POPOVER_ID);
+        if (popover && popover.getAttribute('data-visible') === 'true') {
+          renderUsagePopover(anchorBtn || currentPills[0] || null);
+        }
+      });
+    }
+
+    /**
      * Creates a `button[data-testid="header-usage-limit-pill"]` styled flush with `Open IDE` (`h-7`).
+     * Supports middle-click or `Alt+Click` to force-refresh quota directly without pinning the popover.
      */
     function createUsageLimitPill() {
       const btn = document.createElement('button');
@@ -1359,9 +1393,28 @@
           scheduleHideUsagePopover();
         }
       });
+      btn.addEventListener('mousedown', (e) => {
+        if (e.button === 1 || (e.button === 0 && e.altKey)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      });
+      btn.addEventListener('auxclick', (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          triggerPillQuotaRefresh(btn);
+        }
+      });
       btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (e.altKey) {
+          e.stopImmediatePropagation();
+          triggerPillQuotaRefresh(btn);
+          return;
+        }
         popoverPinnedOpen = !popoverPinnedOpen;
         if (popoverPinnedOpen) {
           fetchQuotaGroups(true);
@@ -1843,10 +1896,150 @@
       repositionVoiceDockAboveComposer(dockEndBtn);
     }
 
+    /**
+     * Keeps newly finished conversations (and cloud/background-updated conversations whose
+     * `lastUserInputTime` is missing or older than `lastModifiedTime`) at the top of the
+     * sidebar `Idle` list instead of letting `xm(summary)` (`projectsSortBy === "last_user_prompt"`)
+     * or `projectsConversationOrder` (`projectsSortBy === "custom"`) drop them down.
+     */
+    function syncFinishedConversationsToTop() {
+      if (isSyncingConversationOrder) {
+        return;
+      }
+      ensureCoreContexts();
+      if (
+        !cachedReduxStore ||
+        typeof cachedReduxStore.getState !== 'function' ||
+        typeof cachedReduxStore.dispatch !== 'function'
+      ) {
+        return;
+      }
+
+      if (!reduxStoreSubscribed && typeof cachedReduxStore.subscribe === 'function') {
+        reduxStoreSubscribed = true;
+        try {
+          cachedReduxStore.subscribe(() => {
+            syncFinishedConversationsToTop();
+          });
+        } catch {}
+      }
+
+      const state = cachedReduxStore.getState();
+      const ts = state && state.trajectorySummaries;
+      const summaries = ts && ts.summaries;
+      if (!summaries || typeof summaries !== 'object') {
+        return;
+      }
+      if (summaries === lastProcessedSummariesRef) {
+        return;
+      }
+      lastProcessedSummariesRef = summaries;
+
+      const keys = Object.keys(summaries);
+      const pendingUpdates = [];
+      const justFinishedIds = [];
+
+      for (let i = 0; i < keys.length; i++) {
+        const cascadeId = keys[i];
+        const summary = summaries[cascadeId];
+        if (!summary || typeof summary !== 'object') continue;
+        if (summary.annotations && summary.annotations.archived) {
+          activeConversationIds.delete(cascadeId);
+          continue;
+        }
+        const meta = summary.trajectoryMetadata;
+        if (meta && (meta.parentConversationId || meta.isBattleModeFork)) {
+          continue;
+        }
+
+        const status = summary.status;
+        const hasWaiting = Array.isArray(summary.waitingSteps) && summary.waitingSteps.length > 0;
+        const isWorking = Boolean(
+          !summary.killed &&
+            (summary.notFullyIdle ||
+              status === 'CASCADE_RUN_STATUS_RUNNING' ||
+              status === 'CASCADE_RUN_STATUS_BUSY' ||
+              status === 'CASCADE_RUN_STATUS_CANCELING' ||
+              status === 1 ||
+              status === 2 ||
+              status === 3 ||
+              hasWaiting)
+        );
+
+        const modDate = parseResetDate(summary.lastModifiedTime);
+        const userDate = parseResetDate(summary.lastUserInputTime);
+        const modMs = modDate ? modDate.getTime() : 0;
+        const userMs = userDate ? userDate.getTime() : 0;
+        const wasWorking = activeConversationIds.has(cascadeId);
+
+        if (isWorking) {
+          activeConversationIds.add(cascadeId);
+          if (modMs > 0 && modMs > userMs + 1000) {
+            pendingUpdates.push({ cascadeId, targetMs: modMs });
+          }
+        } else if (wasWorking) {
+          activeConversationIds.delete(cascadeId);
+          const finishMs = Math.max(Date.now(), modMs, userMs);
+          justFinishedIds.push(cascadeId);
+          if (finishMs > userMs + 500) {
+            pendingUpdates.push({ cascadeId, targetMs: finishMs });
+          }
+        } else if (modMs > 0 && modMs > userMs + 1000) {
+          pendingUpdates.push({ cascadeId, targetMs: modMs });
+        }
+      }
+
+      if (pendingUpdates.length === 0 && justFinishedIds.length === 0) {
+        return;
+      }
+
+      isSyncingConversationOrder = true;
+      try {
+        for (let i = 0; i < pendingUpdates.length; i++) {
+          const item = pendingUpdates[i];
+          cachedReduxStore.dispatch({
+            type: 'trajectorySummaries/applyOptimisticLastUserInputTime',
+            payload: {
+              cascadeId: item.cascadeId,
+              time: new Date(item.targetMs)
+            }
+          });
+        }
+        const nextState = cachedReduxStore.getState();
+        lastProcessedSummariesRef =
+          nextState && nextState.trajectorySummaries ? nextState.trajectorySummaries.summaries : summaries;
+
+        if (justFinishedIds.length > 0) {
+          const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
+          if (storageSvc && typeof storageSvc.get === 'function' && typeof storageSvc.store === 'function') {
+            const sortBy = storageSvc.get('projectsSortBy');
+            if (sortBy === 'custom') {
+              const rawOrder = storageSvc.get('projectsConversationOrder');
+              let orderArr = [];
+              if (Array.isArray(rawOrder)) {
+                orderArr = rawOrder.slice();
+              } else if (typeof rawOrder === 'string' && rawOrder.trim()) {
+                try {
+                  const parsed = JSON.parse(rawOrder);
+                  if (Array.isArray(parsed)) orderArr = parsed;
+                } catch {}
+              }
+              const finishedSet = new Set(justFinishedIds);
+              const nextOrder = justFinishedIds.concat(orderArr.filter((id) => !finishedSet.has(id)));
+              storageSvc.store('projectsConversationOrder', JSON.stringify(nextOrder));
+            }
+          }
+        }
+      } catch {} finally {
+        isSyncingConversationOrder = false;
+      }
+    }
+
     function runMainWorldPass() {
       injectOpenInExplorerMenuItem();
       mountUsageLimitPill();
       syncVoiceAgentSwitchButtons();
+      syncFinishedConversationsToTop();
     }
 
     let rafId = null;
@@ -1995,6 +2188,17 @@
       button[data-testid="header-usage-limit-pill"] {
         -webkit-app-region: no-drag !important;
         position: relative;
+      }
+
+      @keyframes agy-quota-ring-spin {
+        0% { transform: rotate(-90deg); }
+        100% { transform: rotate(270deg); }
+      }
+      button[data-testid="header-usage-limit-pill"][data-refreshing="true"] svg {
+        animation: agy-quota-ring-spin 0.6s linear infinite;
+      }
+      button[data-testid="header-usage-limit-pill"][data-refreshing="true"] {
+        border-color: rgba(34, 197, 94, 0.55) !important;
       }
 
       /* Native-matched floating tooltip */

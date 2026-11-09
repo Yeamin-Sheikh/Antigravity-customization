@@ -1,6 +1,6 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.8.4-blue)
+![Version](https://img.shields.io/badge/version-1.8.5-blue)
 ![Target](https://img.shields.io/badge/Antigravity_Desktop-2.29.0%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
@@ -16,7 +16,8 @@ Zero-dependency Electron ASAR binary patcher and UI customization suite for Goog
 | Unified top-bar and sidebar toggle | `[data-testid="sidebar-nav-collapse-toggle"]` | `Ctrl+Alt+M` | Adds a flush Google Material Symbols `MenuIcon` button next to the sidebar search button that collapses or restores both the 3-item sidebar navigation block (`New Conversation`, `Automations`, `Customizations`) and the 35px top menu bar (`Antigravity`, `Workspace`, `View`, `Window`) together. |
 | Top-header Settings button | `[data-testid="header-settings-button"]` | None | Places a native `SettingsIcon` button beside the hamburger toggle in the top-left header bar and hides the bottom Settings footer bar so the `Conversations` list extends to the bottom of the window. |
 | View in File Explorer (3-dot menu) | `[data-testid="conversation-open-folder-menu-item"]` | None | Injects a flush `View in File Explorer` option inside the 3-dot conversation hover menu (`[data-testid="conversation-kebab"]`) whenever that conversation thread is connected to a local project folder on disk. |
-| Always-on Usage Limit pill | `[data-testid="header-usage-limit-pill"]` | None | Mounts a compact `h-7` usage indicator pill directly to the left of the top-right 3-dot button and `Open IDE` toolbar, displaying both the 5-hour and weekly remaining quota percentages, reset countdowns, and a hover/click breakdown popover, with full clearance for the Windows `- [] X` overlay buttons on the Home / New Conversation screen. |
+| Always-on Usage Limit pill | `[data-testid="header-usage-limit-pill"]` | Middle-click / `Alt+Click` | Mounts a compact `h-7` usage indicator pill directly to the left of the top-right 3-dot button and `Open IDE` toolbar, displaying both the 5-hour and weekly remaining quota percentages, reset countdowns, a hover/click breakdown popover, and instant middle-click or `Alt+Click` force-refresh with a ring spin animation. |
+| Keep finished threads at top of Idle list | `trajectorySummaries/applyOptimisticLastUserInputTime` | None | Automatically syncs `lastUserInputTime` to the latest completion/modification timestamp when a conversation finishes working (or for cloud threads where `lastUserInputTime` is omitted) and prepends to `projectsConversationOrder` under custom sort so finished conversations stay at the top of the `Idle` list instead of dropping down. |
 | One-click Voice Agent switch | `[data-testid="agy-voice-switch-here-button"]` | None | Keeps the Voice Agent button mounted inside the current conversation's composer bar when a Voice Agent session is active in another thread, ending the previous session and activating Voice Agent mode in the current thread in one click while lifting the floating voice dock cleanly above the composer box so they never overlap. |
 | Full Zoom and Reload shortcuts | `window:zoom-*` / `agy-sidebar-toggle:reload-window` | `Ctrl++`, `Ctrl+-`, `Ctrl+0`, `Ctrl+R` | Restores `Ctrl++` / `Ctrl+=` (`Zoom In`), `Ctrl+-` (`Zoom Out`), `Ctrl+0` (`Reset Zoom`), and `Ctrl+R` / `Ctrl+Shift+R` / `F5` (`Reload`), and adds `Reload` plus shortcut labels inside the `View` menu. |
 | Side-panel layout fix | `[data-side-panel-focus-scope="true"] > div[data-active-tab-id]` | None | Scopes window-control right padding strictly to the outer side-panel tab header so inner tab content wrappers (`VHc`) never render a blank 222px right column. |
@@ -107,7 +108,7 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.8.4"` | Semantic version of the patch payload. |
+| `version` | `string` | `"1.8.5"` | Semantic version of the patch payload. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
@@ -141,6 +142,8 @@ When Antigravity Desktop installs an update, the installer replaces `resources/a
 
 | Version | Highlights |
 | :--- | :--- |
+| `1.8.5` | Added middle-click and `Alt+Click` force-refresh with a ring spin animation on the top-right `[data-testid="header-usage-limit-pill"]` Usage Limit pill, and fixed sidebar sorting so newly finished conversations (and cloud conversations missing `lastUserInputTime`) stay at the top of the `Idle` list instead of dropping to the bottom. |
+| `1.8.4` | Removed the duplicate Voice Agent switch button from `[data-testid="voice-dock"]` when the composer footer is present, and automatically lifted `[data-testid="voice-dock"]` above the composer box (`ResizeObserver` + React state sync) so it never covers `Turbo` or the composer controls. |
 | `1.8.3` | Restored the other 2 model quota buckets (Claude / other non-Gemini 5-hour and weekly limits) inside the `#agy-usage-limit-popover` hover/click breakdown popover while keeping the top-right `[data-testid="header-usage-limit-pill"]` strictly locked to Gemini's 5-hour and 7-day limits, and widened `#agy-usage-limit-popover` to `300px` so row titles fit without ellipsis truncation. |
 | `1.8.2` | Fixed `View in File Explorer` click activation across Electron's `contextIsolation: true` boundary (using DOM attributes, `postMessage`, and capture-phase click listeners instead of `CustomEvent.detail`) and added native Base UI `data-highlighted` / focus hover transitions. |
 | `1.8.1` | Filtered the top-right `[data-testid="header-usage-limit-pill"]` indicator strictly to Gemini's 5-hour and 7-day (weekly) quota buckets, excluding Claude and other non-Gemini model buckets. |
