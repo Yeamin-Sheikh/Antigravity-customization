@@ -35,6 +35,10 @@
  *    of the sidebar `Idle` list by syncing `lastUserInputTime` to the completion/modification
  *    timestamp via Redux (`trajectorySummaries/applyOptimisticLastUserInputTime`) and prepending
  *    to `projectsConversationOrder` when custom sort is active.
+ * 8. Customizes the Context Window popover (`[data-testid="context-usage-panel"]`) by removing
+ *    the redundant `Usage` section (`showModelUsage: false`) and mounting a native `Compact context`
+ *    button (`[data-testid="context-usage-compact-button"]`) wired to Antigravity's `/compact`
+ *    on-demand trajectory compaction pipeline (`enable-compact-slash-command`).
  */
 ;(() => {
   'use strict';
@@ -2050,9 +2054,9 @@
           } catch {}
         }
         const defaultFlags = {
-          'enable-voice-remote': true,
           'enable-developer-mode': true,
           'enable-context-usage-indicator': true,
+          'enable-compact-slash-command': true,
           'enable-resource-manager': true,
           'enable-conversation-navigator': true,
           'enable-conversation-navigator-chapter-titles': true,
@@ -2060,6 +2064,13 @@
           'markdown-table-v2': true
         };
         let changed = false;
+        // Disable `enable-voice-remote` because `language_server.exe` blocks remote voice in
+        // `(*Server).isVoiceAllowedIn` (`0x30d6160`) and rejects slash-delimited Cloud conversation IDs
+        // against `^[A-Za-z0-9_-]+$` in `voice.init` (`0x2c20fc0`).
+        if (current['enable-voice-remote'] === true) {
+          current['enable-voice-remote'] = false;
+          changed = true;
+        }
         for (const [flagName, defaultVal] of Object.entries(defaultFlags)) {
           if (typeof current[flagName] !== 'boolean') {
             current[flagName] = defaultVal;
@@ -2491,6 +2502,188 @@
      *    returns an empty response, our local context-aware completion engine provides instant
      *    inline ghost-text suggestions for `<zkb />`.
      */
+    const COMPACT_CONTAINER_TEST_ID = 'context-usage-compact-container';
+    const COMPACT_BUTTON_TEST_ID = 'context-usage-compact-button';
+    let cachedAgentService = null;
+    let cachedOptimisticTrajectory = null;
+    let lastGlobalCascadeConfig = null;
+    const lastCascadeConfigByConvo = new Map();
+    const lastCustomAgentSpecByConvo = new Map();
+    const compactingConvoIds = new Set();
+    const compactErrorByConvo = new Map();
+
+    /**
+     * Clones a `CascadeConfig` object without `$typeName` on the outer `CascadeConfig`,
+     * `CascadePlannerConfig`, and `Experiments` wrappers so `@bufbuild/protobuf`'s `$b()`
+     * factory constructs genuine protobuf message instances with
+     * `plannerConfig.experiments.values["enable-compact-slash-command"] = true`.
+     */
+    function buildCascadeConfigWithCompactExperiment(baseCfg) {
+      const rawCfg = {};
+      if (baseCfg && typeof baseCfg === 'object') {
+        const cfgKeys = Object.keys(baseCfg);
+        for (let i = 0; i < cfgKeys.length; i++) {
+          const k = cfgKeys[i];
+          if (k !== '$typeName') rawCfg[k] = baseCfg[k];
+        }
+      }
+      const rawPlanner = {};
+      if (rawCfg.plannerConfig && typeof rawCfg.plannerConfig === 'object') {
+        const plannerKeys = Object.keys(rawCfg.plannerConfig);
+        for (let i = 0; i < plannerKeys.length; i++) {
+          const k = plannerKeys[i];
+          if (k !== '$typeName') rawPlanner[k] = rawCfg.plannerConfig[k];
+        }
+      }
+      const rawExp = {};
+      if (rawPlanner.experiments && typeof rawPlanner.experiments === 'object') {
+        const expKeys = Object.keys(rawPlanner.experiments);
+        for (let i = 0; i < expKeys.length; i++) {
+          const k = expKeys[i];
+          if (k !== '$typeName') rawExp[k] = rawPlanner.experiments[k];
+        }
+      }
+      const existingValues =
+        rawExp.values && typeof rawExp.values === 'object' ? rawExp.values : {};
+      rawExp.values = {
+        ...existingValues,
+        'enable-compact-slash-command': {
+          value: { case: 'boolValue', value: true }
+        }
+      };
+      rawPlanner.experiments = rawExp;
+      rawCfg.plannerConfig = rawPlanner;
+      return rawCfg;
+    }
+
+    /**
+     * Wraps `agentService` (`kB.Provider`) methods so `enable-compact-slash-command: true` is
+     * always present in `CascadeConfig.PlannerConfig.Experiments.Values` for `sendUserCascadeMessage`,
+     * `getSlashCommands`, `startCascade`, and `sendAllQueuedMessages`.
+     */
+    function ensureAgentServiceCompactWrapped(agentService) {
+      if (!agentService || typeof agentService !== 'object') return;
+      cachedAgentService = agentService;
+      if (agentService._agyCompactWrapped) return;
+      agentService._agyCompactWrapped = true;
+
+      if (typeof agentService.sendUserCascadeMessage === 'function') {
+        const origSend = agentService.sendUserCascadeMessage.bind(agentService);
+        agentService.sendUserCascadeMessage = async function (req, ...rest) {
+          if (req && typeof req === 'object') {
+            if (req.cascadeConfig) {
+              lastGlobalCascadeConfig = req.cascadeConfig;
+              if (req.cascadeId) {
+                lastCascadeConfigByConvo.set(req.cascadeId, req.cascadeConfig);
+              }
+            }
+            if (req.customAgentSpec && req.cascadeId) {
+              lastCustomAgentSpecByConvo.set(req.cascadeId, req.customAgentSpec);
+            }
+            const baseCfg =
+              req.cascadeConfig ||
+              (req.cascadeId && lastCascadeConfigByConvo.get(req.cascadeId)) ||
+              lastGlobalCascadeConfig;
+            req = {
+              ...req,
+              cascadeConfig: buildCascadeConfigWithCompactExperiment(baseCfg)
+            };
+          }
+          return origSend(req, ...rest);
+        };
+      }
+
+      if (typeof agentService.getSlashCommands === 'function') {
+        const origGetSlash = agentService.getSlashCommands.bind(agentService);
+        agentService.getSlashCommands = async function (req, ...rest) {
+          if (req && typeof req === 'object') {
+            if (req.cascadeConfig) {
+              lastGlobalCascadeConfig = req.cascadeConfig;
+              if (req.cascadeId) {
+                lastCascadeConfigByConvo.set(req.cascadeId, req.cascadeConfig);
+              }
+            }
+            if (req.customAgentSpec && req.cascadeId) {
+              lastCustomAgentSpecByConvo.set(req.cascadeId, req.customAgentSpec);
+            }
+            req = {
+              ...req,
+              cascadeConfig: buildCascadeConfigWithCompactExperiment(req.cascadeConfig)
+            };
+          }
+          return origGetSlash(req, ...rest);
+        };
+      }
+
+      if (typeof agentService.startCascade === 'function') {
+        const origStart = agentService.startCascade.bind(agentService);
+        agentService.startCascade = async function (req, ...rest) {
+          if (req && typeof req === 'object') {
+            if (req.cascadeConfig) {
+              lastGlobalCascadeConfig = req.cascadeConfig;
+              if (req.cascadeId) {
+                lastCascadeConfigByConvo.set(req.cascadeId, req.cascadeConfig);
+              }
+            }
+            req = {
+              ...req,
+              cascadeConfig: buildCascadeConfigWithCompactExperiment(req.cascadeConfig)
+            };
+          }
+          return origStart(req, ...rest);
+        };
+      }
+
+      if (typeof agentService.sendAllQueuedMessages === 'function') {
+        const origSendQueued = agentService.sendAllQueuedMessages.bind(agentService);
+        agentService.sendAllQueuedMessages = async function (cascadeId, cascadeConfig, ...rest) {
+          const baseCfg =
+            cascadeConfig ||
+            (cascadeId && lastCascadeConfigByConvo.get(cascadeId)) ||
+            lastGlobalCascadeConfig;
+          return origSendQueued(
+            cascadeId,
+            buildCascadeConfigWithCompactExperiment(baseCfg),
+            ...rest
+          );
+        };
+      }
+    }
+
+    /**
+     * Scans a fiber's hook linked list (`fiber.memoizedState`) for `i0`'s memoized result
+     * (`{ agentScript, conversationId, cascadeConfig, customAgentSpec }`) so we always have
+     * the exact `CascadeConfig` for the active conversation even before a message is sent.
+     */
+    function harvestCascadeConfigFromFiberHooks(fiber) {
+      if (!fiber || !fiber.memoizedState) return null;
+      let hook = fiber.memoizedState;
+      let steps = 0;
+      while (hook && steps < 60) {
+        steps++;
+        const st = hook.memoizedState;
+        const val = Array.isArray(st) && st.length === 2 ? st[0] : st;
+        if (
+          val &&
+          typeof val === 'object' &&
+          val.cascadeConfig &&
+          typeof val.cascadeConfig === 'object' &&
+          val.cascadeConfig.$typeName === 'exa.cortex_pb.CascadeConfig'
+        ) {
+          lastGlobalCascadeConfig = val.cascadeConfig;
+          if (val.conversationId && typeof val.conversationId === 'string') {
+            lastCascadeConfigByConvo.set(val.conversationId, val.cascadeConfig);
+            if (val.customAgentSpec) {
+              lastCustomAgentSpecByConvo.set(val.conversationId, val.customAgentSpec);
+            }
+          }
+          return val;
+        }
+        hook = hook.next;
+      }
+      return null;
+    }
+
     function enableNativeInlineAutocomplete() {
       const probeEl =
         document.querySelector('[data-testid="agent-input-box"] [data-lexical-editor="true"]') ||
@@ -2542,8 +2735,21 @@
           ) {
             agentService = props.value;
           }
+          if (
+            !cachedOptimisticTrajectory &&
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.appendOptimisticUserMessage === 'function'
+          ) {
+            cachedOptimisticTrajectory = props.value;
+          }
         }
+        harvestCascadeConfigFromFiberHooks(fiber);
         fiber = fiber.return;
+      }
+
+      if (agentService) {
+        ensureAgentServiceCompactWrapped(agentService);
       }
 
       // 1. Wrap `agentService.getAgentInputCompletion` on `kB.Provider` FIRST so any subsequent
@@ -2577,15 +2783,36 @@
       }
 
       // 2. Remove `disableInlineCompletion` from `inputComponent.applyFirst`'s `userCohort: ["external"]`
-      //    rule so `applyAll`'s `customFlag: "enable-input-autocomplete"` rule is no longer overwritten.
+      //    rule so `applyAll`'s `customFlag: "enable-input-autocomplete"` rule is no longer overwritten,
+      //    and set `showModelUsage: false` on `inputComponent` so `bqc` does not render the redundant
+      //    `<Tpc />` Usage section inside the Context Window popover.
       let configPatched = false;
       const patchInputComponentConfig = (icConfig) => {
         if (!icConfig || typeof icConfig !== 'object') return;
+        if (icConfig.default && typeof icConfig.default === 'object' && icConfig.default.showModelUsage === true) {
+          icConfig.default.showModelUsage = false;
+          configPatched = true;
+        }
         if (Array.isArray(icConfig.applyFirst)) {
           for (let i = 0; i < icConfig.applyFirst.length; i++) {
             const rule = icConfig.applyFirst[i];
-            if (rule && rule.feature && 'disableInlineCompletion' in rule.feature) {
-              delete rule.feature.disableInlineCompletion;
+            if (rule && rule.feature) {
+              if ('disableInlineCompletion' in rule.feature) {
+                delete rule.feature.disableInlineCompletion;
+                configPatched = true;
+              }
+              if (rule.feature.showModelUsage === true) {
+                rule.feature.showModelUsage = false;
+                configPatched = true;
+              }
+            }
+          }
+        }
+        if (Array.isArray(icConfig.applyAll)) {
+          for (let i = 0; i < icConfig.applyAll.length; i++) {
+            const rule = icConfig.applyAll[i];
+            if (rule && rule.feature && rule.feature.showModelUsage === true) {
+              rule.feature.showModelUsage = false;
               configPatched = true;
             }
           }
@@ -2609,9 +2836,13 @@
           }
         }
         const evaluatedIc = tkaValue.get('inputComponent');
-        if (evaluatedIc && typeof evaluatedIc === 'object' && isInputAutocompleteFlagEnabled()) {
-          if (evaluatedIc.disableInlineCompletion === true) {
+        if (evaluatedIc && typeof evaluatedIc === 'object') {
+          if (isInputAutocompleteFlagEnabled() && evaluatedIc.disableInlineCompletion === true) {
             evaluatedIc.disableInlineCompletion = false;
+            configPatched = true;
+          }
+          if (evaluatedIc.showModelUsage === true) {
+            evaluatedIc.showModelUsage = false;
             configPatched = true;
           }
         }
@@ -2686,6 +2917,325 @@
       }
     }
 
+    /**
+     * Returns the SVG markup for the native `Compact context` button inside
+     * `[data-testid="context-usage-panel"]` based on the current state (`ready`, `compacting`, `compacted`).
+     */
+    function getCompactButtonInnerHtml(state, errorMsg) {
+      if (state === 'compacting') {
+        return (
+          '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 16 16" fill="none" class="agy-compact-spinner shrink-0">' +
+          '<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" class="opacity-25"></circle>' +
+          '<path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>' +
+          '</svg>' +
+          '<span>Compacting context...</span>'
+        );
+      }
+      if (state === 'compacted') {
+        return (
+          '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 -960 960 960" fill="currentColor" class="shrink-0">' +
+          '<path d="M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z"></path>' +
+          '</svg>' +
+          '<span>Compacted</span>'
+        );
+      }
+      if (state === 'error') {
+        return (
+          '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 -960 960 960" fill="currentColor" class="shrink-0">' +
+          '<path d="M440-40v-167l-64 63-56-56 160-160 160 160-56 56-64-63v167h-80Zm0-520L280-720l56-56 64 63v-167h80v167l64-63 56 56-160 160ZM160-440v-80h640v80H160Z"></path>' +
+          '</svg>' +
+          '<span>' + (errorMsg || 'Compaction failed — Retry') + '</span>'
+        );
+      }
+      // Native Google Material Symbols `compress` icon used by `/compact` in `language_server.exe`
+      return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 -960 960 960" fill="currentColor" class="shrink-0">' +
+        '<path d="M440-40v-167l-64 63-56-56 160-160 160 160-56 56-64-63v167h-80Zm0-520L280-720l56-56 64 63v-167h80v167l64-63 56 56-160 160ZM160-440v-80h640v80H160Z"></path>' +
+        '</svg>' +
+        '<span>Compact context</span>'
+      );
+    }
+
+    /**
+     * Triggers on-demand trajectory compaction (`/compact`) for `conversationId` using
+     * Antigravity's native `SlashCommandScopeItem` (`name: "compact"`, `type: 1` `SYSTEM`)
+     * and `CascadeConfig.PlannerConfig.Experiments.Values["enable-compact-slash-command"] = true`.
+     */
+    async function triggerConversationCompaction(conversationId, panelContext) {
+      if (!conversationId || compactingConvoIds.has(conversationId)) {
+        return;
+      }
+
+      const agentService = (panelContext && panelContext.agentService) || cachedAgentService;
+      if (!agentService || typeof agentService.sendUserCascadeMessage !== 'function') {
+        return;
+      }
+      ensureAgentServiceCompactWrapped(agentService);
+
+      const optimisticTrajectory =
+        (panelContext && panelContext.optimisticTrajectory) || cachedOptimisticTrajectory;
+      const baseCfg =
+        (panelContext && panelContext.cascadeConfig) ||
+        lastCascadeConfigByConvo.get(conversationId) ||
+        lastGlobalCascadeConfig;
+      const customAgentSpec =
+        (panelContext && panelContext.customAgentSpec) ||
+        lastCustomAgentSpecByConvo.get(conversationId);
+
+      const compactItems = [
+        {
+          chunk: {
+            case: 'item',
+            value: {
+              scopeItem: {
+                case: 'slashCommand',
+                value: {
+                  info: {
+                    name: 'compact',
+                    type: 1
+                  },
+                  argumentValues: {}
+                }
+              }
+            }
+          }
+        }
+      ];
+
+      compactingConvoIds.add(conversationId);
+      compactErrorByConvo.delete(conversationId);
+      customizeContextUsagePanel();
+
+      let optHandle = null;
+      if (
+        optimisticTrajectory &&
+        typeof optimisticTrajectory.appendOptimisticUserMessage === 'function'
+      ) {
+        try {
+          optHandle = optimisticTrajectory.appendOptimisticUserMessage({
+            cascadeId: conversationId,
+            items: compactItems,
+            media: []
+          });
+        } catch {}
+      }
+
+      try {
+        await agentService.sendUserCascadeMessage({
+          cascadeId: conversationId,
+          items: compactItems,
+          media: [],
+          cascadeConfig: buildCascadeConfigWithCompactExperiment(baseCfg),
+          ...(customAgentSpec ? { customAgentSpec } : {})
+        });
+      } catch (err) {
+        const msg = err && err.message ? String(err.message) : 'Compaction failed';
+        if (optHandle && typeof optHandle.markAsFailed === 'function') {
+          try {
+            optHandle.markAsFailed(msg);
+          } catch {}
+        }
+        compactErrorByConvo.set(conversationId, 'Retry compact');
+      } finally {
+        compactingConvoIds.delete(conversationId);
+        customizeContextUsagePanel();
+      }
+    }
+
+    /**
+     * Customizes `[data-testid="context-usage-panel"]` inside the Context Window popover:
+     * 1. Removes any sibling `div.border-t` (`<Tpc />` Usage section) if present.
+     * 2. Mounts and updates a native `Compact context` action button (`[data-testid="context-usage-compact-button"]`)
+     *    at the bottom of `[data-testid="context-usage-panel"]`.
+     */
+    function customizeContextUsagePanel() {
+      const panels = document.querySelectorAll('[data-testid="context-usage-panel"]');
+      if (panels.length === 0) return;
+
+      for (let i = 0; i < panels.length; i++) {
+        const panel = panels[i];
+
+        // Remove any sibling `<Tpc />` Usage section wrapper if it was rendered before config patch
+        const nextSib = panel.nextElementSibling;
+        if (nextSib && nextSib.classList && nextSib.classList.contains('border-t')) {
+          nextSib.style.display = 'none';
+        }
+
+        // Walk up the React fiber tree from `panel` (`dqc`) through the portal to `bqc`, `hwc`, `kwc`,
+        // `M1a.Provider`, and `kB.Provider`.
+        let fiber = getReactFiber(panel);
+        let summary = null;
+        let conversationId = null;
+        let isRunning = false;
+        let cascadeConfig = null;
+        let customAgentSpec = null;
+        let agentService = cachedAgentService;
+        let optimisticTrajectory = cachedOptimisticTrajectory;
+
+        while (fiber) {
+          const props = fiber.memoizedProps;
+          if (props && typeof props === 'object') {
+            if (
+              !summary &&
+              props.summary &&
+              typeof props.summary === 'object' &&
+              typeof props.summary.usedTokens === 'number'
+            ) {
+              summary = props.summary;
+            }
+            if (
+              !conversationId &&
+              typeof props.conversationId === 'string' &&
+              props.conversationId
+            ) {
+              conversationId = props.conversationId;
+            }
+            if ('contextUsageIndicator' in props && 'cascadeId' in props) {
+              if (!conversationId && typeof props.cascadeId === 'string') {
+                conversationId = props.cascadeId;
+              }
+              if (props.isRunning) {
+                isRunning = true;
+              }
+            }
+            if (
+              props.value &&
+              typeof props.value === 'object' &&
+              typeof props.value.sendUserCascadeMessage === 'function'
+            ) {
+              agentService = props.value;
+              ensureAgentServiceCompactWrapped(agentService);
+            }
+            if (
+              props.value &&
+              typeof props.value === 'object' &&
+              typeof props.value.appendOptimisticUserMessage === 'function'
+            ) {
+              optimisticTrajectory = props.value;
+              cachedOptimisticTrajectory = optimisticTrajectory;
+            }
+          }
+          const hookedCfg = harvestCascadeConfigFromFiberHooks(fiber);
+          if (hookedCfg && !cascadeConfig) {
+            cascadeConfig = hookedCfg.cascadeConfig;
+            customAgentSpec = hookedCfg.customAgentSpec;
+          }
+          fiber = fiber.return;
+        }
+
+        // Also check Redux `trajectorySummaries` run status for `conversationId`
+        if (
+          conversationId &&
+          cachedReduxStore &&
+          typeof cachedReduxStore.getState === 'function'
+        ) {
+          try {
+            const st = cachedReduxStore.getState();
+            const trajSum =
+              st &&
+              st.trajectorySummaries &&
+              st.trajectorySummaries.summaries &&
+              st.trajectorySummaries.summaries[conversationId];
+            if (trajSum) {
+              const s = trajSum.status;
+              if (
+                trajSum.notFullyIdle ||
+                s === 'CASCADE_RUN_STATUS_RUNNING' ||
+                s === 'CASCADE_RUN_STATUS_BUSY' ||
+                s === 1 ||
+                s === 2
+              ) {
+                isRunning = true;
+              }
+            }
+          } catch {}
+        }
+
+        const isCompacting = Boolean(
+          conversationId && (compactingConvoIds.has(conversationId) || (isRunning && compactingConvoIds.size > 0))
+        );
+        const isCompacted = Boolean(summary && summary.compactedSinceLastCall && !isCompacting);
+        const hasConvoTokens = !summary || summary.conversationTokens > 0;
+        const errText = conversationId ? compactErrorByConvo.get(conversationId) : null;
+
+        let btnState = 'ready';
+        if (isCompacting) {
+          btnState = 'compacting';
+        } else if (isCompacted) {
+          btnState = 'compacted';
+        } else if (errText) {
+          btnState = 'error';
+        }
+
+        const isDisabled = Boolean(
+          !conversationId || isCompacting || isRunning || isCompacted || !hasConvoTokens
+        );
+
+        let container = panel.querySelector('[data-testid="' + COMPACT_CONTAINER_TEST_ID + '"]');
+        let btn = container
+          ? container.querySelector('[data-testid="' + COMPACT_BUTTON_TEST_ID + '"]')
+          : null;
+
+        if (!container || !btn) {
+          container = document.createElement('div');
+          container.setAttribute('data-testid', COMPACT_CONTAINER_TEST_ID);
+          container.className = 'pt-1 mt-0.5 border-t border-border/60 flex items-center';
+
+          btn = document.createElement('button');
+          btn.type = 'button';
+          btn.setAttribute('data-testid', COMPACT_BUTTON_TEST_ID);
+          btn.className =
+            'agy-button inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-border bg-secondary/50 px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-secondary active:bg-secondary/80 disabled:pointer-events-none disabled:opacity-50 cursor-pointer select-none outline-none focus-visible:ring-1 focus-visible:ring-primary';
+
+          btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const cid = btn.getAttribute('data-conversation-id');
+            if (!cid || btn.disabled) return;
+            void triggerConversationCompaction(cid, btn._agyPanelContext);
+          });
+
+          container.appendChild(btn);
+          panel.appendChild(container);
+        }
+
+        btn._agyPanelContext = {
+          agentService,
+          optimisticTrajectory,
+          cascadeConfig,
+          customAgentSpec
+        };
+
+        if (conversationId) {
+          btn.setAttribute('data-conversation-id', conversationId);
+        }
+
+        const prevState = btn.getAttribute('data-compact-state');
+        if (prevState !== btnState) {
+          btn.setAttribute('data-compact-state', btnState);
+          btn.innerHTML = getCompactButtonInnerHtml(btnState, errText);
+        }
+
+        if (btn.disabled !== isDisabled) {
+          btn.disabled = isDisabled;
+        }
+
+        const tooltipText = isCompacting
+          ? 'Summarizing and compacting older conversation turns...'
+          : isCompacted
+            ? 'Context window was compacted since the last response'
+            : !hasConvoTokens
+              ? 'No conversation turns to compact yet'
+              : isRunning
+                ? 'Wait for the current response to finish before compacting'
+                : 'Summarize older turns to free up context window tokens (/compact)';
+        if (btn.title !== tooltipText) {
+          btn.title = tooltipText;
+          btn.setAttribute('aria-label', tooltipText);
+        }
+      }
+    }
+
     function runMainWorldPass() {
       injectOpenInExplorerMenuItem();
       mountUsageLimitPill();
@@ -2693,6 +3243,7 @@
       syncFinishedConversationsToTop();
       ensureContextIndicatorPrefEnabled();
       enableNativeInlineAutocomplete();
+      customizeContextUsagePanel();
     }
 
     let rafId = null;
@@ -2852,6 +3403,19 @@
       }
       button[data-testid="header-usage-limit-pill"][data-refreshing="true"] {
         border-color: rgba(34, 197, 94, 0.55) !important;
+      }
+
+      /* Hide redundant Usage section inside the Context Window popover */
+      [data-testid="context-usage-panel"] + div.border-t {
+        display: none !important;
+      }
+
+      @keyframes agy-compact-spin {
+        0% { transform: rotate(0deg); }
+        100% { transform: rotate(360deg); }
+      }
+      .agy-compact-spinner {
+        animation: agy-compact-spin 0.75s linear infinite;
       }
 
       /* Native-matched floating tooltip */
@@ -3660,10 +4224,14 @@
           } catch {}
         }
         let changed = false;
+        if (current['enable-voice-remote'] === true) {
+          current['enable-voice-remote'] = false;
+          changed = true;
+        }
         for (const [k, v] of [
-          ['enable-voice-remote', true],
           ['enable-developer-mode', true],
           ['enable-context-usage-indicator', true],
+          ['enable-compact-slash-command', true],
           ['enable-resource-manager', true],
           ['enable-conversation-navigator', true],
           ['enable-conversation-navigator-chapter-titles', true],

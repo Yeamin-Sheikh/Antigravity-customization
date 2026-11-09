@@ -1,11 +1,11 @@
 {
   "modName": "antigravity-sidebar-toggle",
-  "version": "1.8.8",
+  "version": "1.8.9",
   "collapsedByDefault": true,
   "shortcutKey": "m",
   "storageKey": "agy.sidebarNavCollapsed.v1",
   "preferencesFileName": "sidebar-toggle-config.json",
   "changelogUrl": "https://antigravity.google/docs/changelog",
   "marker": "/* === AGY_SIDEBAR_NAV_TOGGLE_MOD === */",
-  "description": "Unifies the sidebar navigation collapse toggle and the 35px top menu bar toggle into a single flush MenuIcon button (Ctrl+Alt+M), moves Settings to the top header bar, fixes View -> Reset Zoom (Ctrl+0) and Reload (Ctrl+R), adds Changelog to the Antigravity menu, adds View in File Explorer to conversation 3-dot menus for local project threads, displays an always-on Usage Limit pill with middle-click / Alt+Click force-refresh, keeps newly finished and cloud conversations at the top of the Idle list, adds a one-click Voice Agent switch button in the composer bar, pins the auto-updater to Cohort #1 with post-update auto-repatching, and enables curated feature flags including remote voice, context usage indicator, resource manager, conversation navigator, inline autocomplete, upgraded markdown tables, and the Developer settings tab."
+  "description": "Unifies the sidebar navigation collapse toggle and the 35px top menu bar toggle into a single flush MenuIcon button (Ctrl+Alt+M), moves Settings to the top header bar, fixes View -> Reset Zoom (Ctrl+0) and Reload (Ctrl+R), adds Changelog to the Antigravity menu, adds View in File Explorer to conversation 3-dot menus for local project threads, displays an always-on Usage Limit pill with middle-click / Alt+Click force-refresh, removes the duplicate Usage section inside the Context Window popover and adds a one-click native Compact button backed by /compact, keeps newly finished and cloud conversations at the top of the Idle list, adds a one-click Voice Agent switch button in the composer bar, pins the auto-updater to Cohort #1 with post-update auto-repatching, and enables curated feature flags including context usage indicator, resource manager, conversation navigator, inline autocomplete, upgraded markdown tables, and the Developer settings tab."
 }
