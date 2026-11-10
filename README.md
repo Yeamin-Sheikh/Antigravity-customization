@@ -1,7 +1,7 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.9.4-blue)
-![Target](https://img.shields.io/badge/Antigravity_Desktop-2.30.0%2B-4f46e5)
+![Version](https://img.shields.io/badge/version-1.9.5-blue)
+![Target](https://img.shields.io/badge/Antigravity_Desktop-2.31.0%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
 
@@ -111,7 +111,7 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.9.4"` | Semantic version of the patch payload. |
+| `version` | `string` | `"1.9.5"` | Semantic version of the patch payload. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
@@ -145,6 +145,7 @@ When Antigravity Desktop installs an update, the installer replaces `resources/a
 
 | Version | Highlights |
 | :--- | :--- |
+| `1.9.5` | Adapted top-right header cluster and window-control selectors for Antigravity Desktop `2.31.0` (restoring the `[data-testid="toggle-aux-sidebar"]` Side Panel button and preventing `- [] X` overlap after `.top-0` was removed from the floating header cluster), mounted the `[data-testid="header-usage-limit-pill"]` Usage Limit pill beside `- [] X` on `[data-testid="title-menu-bar"]` when the 35px top menu bar is open, and deduplicated the Usage Limit pill across split panes so only a single pill renders in the top-rightmost pane. |
 | `1.9.4` | Adapted for Antigravity Desktop `2.30.0` (`f_0000ca`): restored `[data-testid="context-usage-indicator"]`, `[data-testid="context-usage-panel"]`, and the `Context and Quota Indicator` setting after `buildBindings.contextUsageIndicator` was omitted from `2.30.0`'s external bundle, synced custom flag writes with `2.30.0`'s `installCustomFlagOverridesSync()` (`agy-flag-overrides-write`) in `dist/preload.js`, and forced `enable-voice-remote-control: false` alongside `enable-voice-remote: false`. |
 | `1.9.3` | Added a segmented `256K / 500K / 1M` compaction threshold selector pill inside the Context Window popover, fixed `Ctrl+R` live hot-reloading of `src/payload-preload.js`, and hid the Gemini Live voice button on Cloud conversations. |
 | `1.8.8` | Fixed `enable-input-autocomplete` on external desktop builds by bypassing the `applyFirst` (`userCohort: "external"`) rule that overwrote `applyAll`'s `disableInlineCompletion: false` in `oka()`, and wrapped `agentService.getAgentInputCompletion` with a local context-aware ghost-text completion fallback when `language_server.exe`'s `GetInputCompletion` returns `{}` due to `IsGoogleEnvironment === false`. |

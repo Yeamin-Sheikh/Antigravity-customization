@@ -1433,27 +1433,38 @@
     }
 
     /**
-     * Mounts the always-on Usage Limit pill on the left side of the top-right 3-dot (`...`)
-     * and `Open IDE` toolbar (`[data-testid="pane-titlebar-toolbar"] > div.flex.items-center.gap-1`).
+     * Mounts a single always-on Usage Limit pill:
+     * - When the 35px top menu bar (`[data-testid="title-menu-bar"]`) is visible
+     *   (`data-agy-nav-collapsed !== "true"`), mounts the pill at the right end of
+     *   `[data-testid="title-menu-bar"]` immediately to the left of Windows' `- [] X` caption controls.
+     * - When the 35px top menu bar is collapsed (`data-agy-nav-collapsed === "true"`), mounts the
+     *   single pill inside the top-rightmost `[data-testid="pane-titlebar-toolbar"] > div.flex.items-center`
+     *   (never duplicating across multiple split panes), or falls back to the top-right floating cluster.
      */
     function mountUsageLimitPill() {
-      const toolbars = document.querySelectorAll('[data-testid="pane-titlebar-toolbar"] > div.flex.items-center');
-      if (toolbars.length > 0) {
-        const validParents = new Set();
-        for (let i = 0; i < toolbars.length; i++) {
-          const container = toolbars[i];
-          validParents.add(container);
-          let pill = container.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
-          if (!pill) {
-            pill = createUsageLimitPill();
-            container.insertBefore(pill, container.firstChild);
-          } else if (container.firstElementChild !== pill) {
-            container.insertBefore(pill, container.firstChild);
-          }
+      const isTopBarCollapsed = document.documentElement.getAttribute('data-agy-nav-collapsed') === 'true';
+      const menuBar = !isTopBarCollapsed ? document.querySelector('[data-testid="title-menu-bar"]') : null;
+
+      if (menuBar) {
+        let pill =
+          menuBar.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
+          document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+        if (!pill) {
+          pill = createUsageLimitPill();
+        }
+        const targetMarginRight = 'max(138px, calc(100vw - env(titlebar-area-width, 100vw)))';
+        if (pill.style.marginLeft !== 'auto') {
+          pill.style.marginLeft = 'auto';
+        }
+        if (pill.style.marginRight !== targetMarginRight) {
+          pill.style.marginRight = targetMarginRight;
+        }
+        if (pill.parentElement !== menuBar || menuBar.lastElementChild !== pill) {
+          menuBar.appendChild(pill);
         }
         const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
         for (let i = 0; i < allPills.length; i++) {
-          if (!allPills[i].parentElement || !validParents.has(allPills[i].parentElement)) {
+          if (allPills[i] !== pill) {
             allPills[i].remove();
           }
         }
@@ -1464,13 +1475,99 @@
         return;
       }
 
-      // Fallback when no conversation thread is open (empty state)
-      const rightCluster = document.querySelector('.agy-shell > div.flex-1 > div.absolute.right-0.top-0.z-50 > div');
-      if (rightCluster) {
-        let pill = rightCluster.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+      const toolbars = document.querySelectorAll('[data-testid="pane-titlebar-toolbar"] > div.flex.items-center');
+      if (toolbars.length > 0) {
+        let candidates = [];
+        for (let i = 0; i < toolbars.length; i++) {
+          const container = toolbars[i];
+          const parentToolbar = container.parentElement;
+          const inlineStyle = (parentToolbar && parentToolbar.getAttribute('style')) || '';
+          if (!inlineStyle.includes('padding-right: 8px')) {
+            candidates.push(container);
+          }
+        }
+        if (candidates.length === 0) {
+          candidates = Array.from(toolbars);
+        }
+
+        let targetContainer = candidates[0];
+        if (candidates.length > 1) {
+          let minTop = Infinity;
+          const measured = candidates.map((c) => {
+            const p = c.parentElement || c;
+            const rect = p.getBoundingClientRect();
+            if (rect.width > 0 || rect.height > 0) {
+              if (rect.top < minTop) minTop = rect.top;
+            }
+            return { container: c, rect };
+          });
+          if (minTop < Infinity) {
+            let best = null;
+            for (let i = 0; i < measured.length; i++) {
+              const item = measured[i];
+              if (item.rect.top <= minTop + 12) {
+                if (!best || item.rect.right >= best.rect.right) {
+                  best = item;
+                }
+              }
+            }
+            targetContainer = best ? best.container : candidates[candidates.length - 1];
+          } else {
+            targetContainer = candidates[candidates.length - 1];
+          }
+        }
+
+        let pill =
+          targetContainer.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
+          document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
         if (!pill) {
           pill = createUsageLimitPill();
+        }
+        if (pill.style.marginLeft) {
+          pill.style.marginLeft = '';
+        }
+        if (pill.style.marginRight) {
+          pill.style.marginRight = '';
+        }
+        if (pill.parentElement !== targetContainer || targetContainer.firstElementChild !== pill) {
+          targetContainer.insertBefore(pill, targetContainer.firstChild);
+        }
+        const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+        for (let i = 0; i < allPills.length; i++) {
+          if (allPills[i] !== pill) {
+            allPills[i].remove();
+          }
+        }
+        if (!quotaGroupsCache && !quotaFetchInFlight) {
+          fetchQuotaGroups(false);
+        }
+        updateUsageLimitPillUI();
+        return;
+      }
+
+      // Fallback when no pane-titlebar-toolbar is mounted in the DOM
+      const rightCluster = document.querySelector('.agy-shell > div.flex-1 > div.absolute.right-0.z-50 > div');
+      if (rightCluster) {
+        let pill =
+          rightCluster.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
+          document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+        if (!pill) {
+          pill = createUsageLimitPill();
+        }
+        if (pill.style.marginLeft) {
+          pill.style.marginLeft = '';
+        }
+        if (pill.style.marginRight) {
+          pill.style.marginRight = '';
+        }
+        if (pill.parentElement !== rightCluster || rightCluster.firstElementChild !== pill) {
           rightCluster.insertBefore(pill, rightCluster.firstChild);
+        }
+        const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+        for (let i = 0; i < allPills.length; i++) {
+          if (allPills[i] !== pill) {
+            allPills[i].remove();
+          }
         }
         if (!quotaGroupsCache && !quotaFetchInFlight) {
           fetchQuotaGroups(false);
@@ -4092,8 +4189,18 @@
         attributes: true,
         attributeFilter: ['disabled']
       });
+      if (document.documentElement) {
+        const rootAttrObs = new MutationObserver(() => {
+          mountUsageLimitPill();
+        });
+        rootAttrObs.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-agy-nav-collapsed']
+        });
+      }
       window.addEventListener('resize', () => {
         requestAnimationFrame(() => {
+          mountUsageLimitPill();
           repositionVoiceDockAboveComposer(null);
           updateCustomContextPopoverPosition();
         });
@@ -4175,11 +4282,12 @@
          ResizeObserver on Z to update --right-cluster-width automatically.
          NOTE: Target div[data-active-tab-id] specifically (the 40px top tab bar in jIc), NOT > div:first-child,
          because VHc (the inner tab content wrapper) also has data-side-panel-focus-scope="true". */
-      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.right-0.top-0.z-50 > div {
+      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.right-0.z-50 > div {
         padding-right: max(138px, calc(100vw - env(titlebar-area-width, 100vw))) !important;
       }
-      html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"] {
-        padding-right: max(8px, calc(var(--right-cluster-width, 146px) - 4px - var(--aux-pane-width, 0px))) !important;
+      html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"]:not([style*="padding-right: 8px"]),
+      html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]) {
+        padding-right: max(8px, calc(var(--right-cluster-width, 146px) - 4px - var(--aux-pane-width, 0px) - var(--card-gap-right, 0px))) !important;
       }
       html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] {
         padding-right: calc(var(--right-cluster-width, 218px) + 4px) !important;
@@ -4194,8 +4302,8 @@
       }
 
       /* Ensure interactive controls inside the 40px header row remain clickable (no-drag) */
-      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.left-0.top-0.z-50,
-      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.right-0.top-0.z-50,
+      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.left-0.z-50,
+      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.right-0.z-50,
       html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"],
       html[${ATTR_COLLAPSED}="true"] [data-testid="sidebar-sash"],
       html[${ATTR_COLLAPSED}="true"] [data-testid="side-panel-sash"],
