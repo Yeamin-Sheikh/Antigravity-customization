@@ -186,29 +186,235 @@ function stripExistingMarkerBlock(sourceText, marker) {
 }
 
 /**
- * Compacts JavaScript source for embedding inside `dist/preload.js` in `app.asar` so that
- * the executable code always finishes well before any cached `targetPreloadSize` ceiling
- * held in memory by an already-running Electron `asar::Archive` instance on `Ctrl+R`.
+ * Lexer-aware JavaScript compactor for embedding inside `dist/preload.js` and `dist/main.js`.
+ * Strips JS comments and non-significant code indentation ONLY outside string, template, and
+ * regular-expression literals (while also stripping CSS comments/whitespace inside `styleEl.textContent`),
+ * so string literals and operators are preserved verbatim and code finishes well inside its fixed
+ * ASAR byte slot without shifting offsets against a running Electron `asar::Archive` header.
  */
-function compactJsForAsar(code) {
-  return code
-    .replace(/\r\n/g, '\n')
-    .replace(/\/\*[\s\S]*?\*\//g, (m) => (m.includes('AGY_SIDEBAR_NAV_TOGGLE_MOD') ? m : ''))
-    .replace(/^[ \t]*\/\/.*$/gm, '')
-    .replace(/[ \t]+(\r?\n)/g, '\n')
-    .replace(/\n[ \t]+/g, '\n')
-    .replace(/\n{2,}/g, '\n')
-    .replace(/([;,{(\[])\n/g, (_m, c) => c);
+function compactJsForAsar(rawCode) {
+  const src = rawCode
+    .replace(/(styleEl\.textContent = `)([\s\S]*?)(`;)/, (_m, open, css, close) => {
+      const compactCss = css
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^[ \t]+/gm, '')
+        .replace(/[ \t]+$/gm, '')
+        .replace(/\s*([{:;,>])\s*/g, '$1')
+        .replace(/\r?\n/g, '');
+      return open + compactCss + close;
+    });
+
+  const out = [];
+  let lastCh = '';
+  const push = (str) => {
+    if (!str) return;
+    out.push(str);
+    lastCh = str[str.length - 1];
+  };
+
+  let i = 0;
+  const n = src.length;
+  let mode = 'code';
+  const templateBraceDepth = [];
+  let lastSigToken = '';
+
+  const REGEX_PRECEDERS = new Set([
+    '', '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';',
+    '+', '-', '*', '%', '<', '>', '^', '~',
+    'return', 'typeof', 'instanceof', 'in', 'of', 'void', 'delete', 'throw', 'new', 'case', 'yield', 'await'
+  ]);
+
+  while (i < n) {
+    const c = src[i];
+    const next = src[i + 1];
+
+    if (mode === 'code') {
+      if (c === '\r') {
+        i++;
+        continue;
+      }
+      if (c === '/' && next === '/') {
+        while (i < n && src[i] !== '\n') i++;
+        continue;
+      }
+      if (c === '/' && next === '*') {
+        const end = src.indexOf('*/', i + 2);
+        if (end === -1) break;
+        const comment = src.slice(i, end + 2);
+        if (comment.includes('AGY_SIDEBAR_NAV_TOGGLE_MOD')) {
+          push(comment);
+        }
+        i = end + 2;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        const q = c;
+        let start = i;
+        i++;
+        while (i < n) {
+          const sc = src[i];
+          i++;
+          if (sc === '\\' && i < n) {
+            i++;
+            continue;
+          }
+          if (sc === q) break;
+        }
+        push(src.slice(start, i));
+        lastSigToken = q;
+        continue;
+      }
+      if (c === '`') {
+        push(c);
+        i++;
+        mode = 'template';
+        continue;
+      }
+      if (c === '/' && next !== '/' && next !== '*' && REGEX_PRECEDERS.has(lastSigToken)) {
+        let start = i;
+        i++;
+        let inClass = false;
+        while (i < n) {
+          const rc = src[i];
+          i++;
+          if (rc === '\\' && i < n) {
+            i++;
+            continue;
+          }
+          if (rc === '\n') break;
+          if (rc === '[') inClass = true;
+          else if (rc === ']') inClass = false;
+          else if (rc === '/' && !inClass) break;
+        }
+        while (i < n && /[dgimsuvy]/.test(src[i])) {
+          i++;
+        }
+        push(src.slice(start, i));
+        lastSigToken = '/';
+        continue;
+      }
+      if (c === '\n') {
+        i++;
+        while (i < n && (src[i] === ' ' || src[i] === '\t' || src[i] === '\r' || src[i] === '\n')) {
+          i++;
+        }
+        const nextCh = src[i] || '';
+        const afterBlockKeyword =
+          lastCh === '}' &&
+          /^(?:function|const|let|var|if|for|while|try|catch|finally|else|return|switch|case)\b/.test(
+            src.slice(i, i + 10)
+          );
+        if (
+          out.length > 0 &&
+          !afterBlockKeyword &&
+          lastCh !== ';' &&
+          lastCh !== '{' &&
+          lastCh !== ',' &&
+          lastCh !== '(' &&
+          lastCh !== '[' &&
+          lastCh !== ':' &&
+          lastCh !== '=' &&
+          lastCh !== '&' &&
+          lastCh !== '|' &&
+          lastCh !== '?' &&
+          lastCh !== '.' &&
+          !(lastCh === '+' && nextCh !== '+') &&
+          nextCh !== '}' &&
+          nextCh !== ')' &&
+          nextCh !== ']' &&
+          nextCh !== '.' &&
+          nextCh !== '?' &&
+          nextCh !== ':'
+        ) {
+          push('\n');
+        }
+        continue;
+      }
+      if (c === ' ' || c === '\t') {
+        while (i < n && (src[i] === ' ' || src[i] === '\t')) i++;
+        const nextCh = src[i] || '';
+        if (
+          (/[A-Za-z0-9_$]/.test(lastCh) && /[A-Za-z0-9_$]/.test(nextCh)) ||
+          (lastCh === '+' && nextCh === '+') ||
+          (lastCh === '-' && nextCh === '-')
+        ) {
+          push(' ');
+        }
+        continue;
+      }
+      if (/[A-Za-z0-9_$]/.test(c)) {
+        let j = i;
+        while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j++;
+        const word = src.slice(i, j);
+        push(word);
+        lastSigToken = word;
+        i = j;
+        continue;
+      }
+      if (c === '{' && templateBraceDepth.length > 0) {
+        templateBraceDepth[templateBraceDepth.length - 1]++;
+      } else if (c === '}' && templateBraceDepth.length > 0) {
+        templateBraceDepth[templateBraceDepth.length - 1]--;
+        if (templateBraceDepth[templateBraceDepth.length - 1] === 0) {
+          templateBraceDepth.pop();
+          push(c);
+          i++;
+          mode = 'template';
+          continue;
+        }
+      }
+      push(c);
+      lastSigToken = c;
+      i++;
+    } else if (mode === 'template') {
+      if (c === '\r' && next === '\n') {
+        i++;
+        continue;
+      }
+      if (c === '\\' && i + 1 < n) {
+        push(src.slice(i, i + 2));
+        i += 2;
+        continue;
+      }
+      if (c === '$' && next === '{') {
+        push('${');
+        i += 2;
+        templateBraceDepth.push(1);
+        mode = 'code';
+        lastSigToken = '{';
+        continue;
+      }
+      if (c === '`') {
+        push(c);
+        i++;
+        mode = 'code';
+        lastSigToken = '`';
+        continue;
+      }
+      // Trim pure HTML template tag-line indentation (`\n        <` -> `<`) safely
+      if (c === '\n') {
+        let j = i + 1;
+        while (j < n && (src[j] === ' ' || src[j] === '\t')) j++;
+        if (src[j] === '<' && lastCh === '>') {
+          i = j;
+          continue;
+        }
+      }
+      push(c);
+      i++;
+    }
+  }
+  return out.join('');
 }
 
-const DEFAULT_PRELOAD_SLOT_SIZE = 165589;
-const DEFAULT_MAIN_SLOT_SIZE = 35763;
+const DEFAULT_PRELOAD_SLOT_SIZE = 262144;
+const DEFAULT_MAIN_SLOT_SIZE = 65536;
 
 /**
  * Rebuilds the ASAR archive buffer with modified `dist/preload.js` and `dist/main.js` contents,
  * recalculating every packed file's offset, byte size, and 4 MB block SHA-256 integrity hashes.
  */
-function repackAsar(originalBytes, { preloadAppendix, mainAppendix, marker, targetPreloadSize }) {
+function repackAsar(originalBytes, { preloadAppendix, mainAppendix, marker, targetPreloadSize, targetMainSize }) {
   const { header, dataStart } = parseAsar(originalBytes);
   const chunks = [];
   let runningOffset = 0;
@@ -232,10 +438,10 @@ function repackAsar(originalBytes, { preloadAppendix, mainAppendix, marker, targ
         const cleanPreload = stripExistingMarkerBlock(content.toString('utf8'), marker);
         const compactedAppendix = compactJsForAsar(preloadAppendix);
         let fullPreloadStr = `${cleanPreload}\n\n${marker}\n${compactedAppendix}\n`;
-        const desiredSize =
-          typeof targetPreloadSize === 'number' && targetPreloadSize > 0
-            ? targetPreloadSize
-            : DEFAULT_PRELOAD_SLOT_SIZE;
+        const desiredSize = Math.max(
+          DEFAULT_PRELOAD_SLOT_SIZE,
+          typeof targetPreloadSize === 'number' && targetPreloadSize > 0 ? targetPreloadSize : 0
+        );
         const curByteLen = Buffer.byteLength(fullPreloadStr, 'utf8');
         if (curByteLen < desiredSize) {
           fullPreloadStr += ' '.repeat(desiredSize - curByteLen);
@@ -245,9 +451,13 @@ function repackAsar(originalBytes, { preloadAppendix, mainAppendix, marker, targ
         const cleanMain = stripExistingMarkerBlock(content.toString('utf8'), marker);
         const compactedMain = compactJsForAsar(mainAppendix);
         let fullMainStr = `${cleanMain}\n\n${marker}\n${compactedMain}\n`;
+        const desiredMainSize = Math.max(
+          DEFAULT_MAIN_SLOT_SIZE,
+          typeof targetMainSize === 'number' && targetMainSize > 0 ? targetMainSize : 0
+        );
         const curMainLen = Buffer.byteLength(fullMainStr, 'utf8');
-        if (curMainLen < DEFAULT_MAIN_SLOT_SIZE) {
-          fullMainStr += ' '.repeat(DEFAULT_MAIN_SLOT_SIZE - curMainLen);
+        if (curMainLen < desiredMainSize) {
+          fullMainStr += ' '.repeat(desiredMainSize - curMainLen);
         }
         content = Buffer.from(fullMainStr, 'utf8');
       }
@@ -331,6 +541,7 @@ module.exports = {
   readPackedFile,
   verifyCommonJsCompiles,
   stripExistingMarkerBlock,
+  compactJsForAsar,
   repackAsar,
   verifyAsarIntegrity
 };

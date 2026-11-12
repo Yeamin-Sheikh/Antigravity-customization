@@ -24,7 +24,9 @@ const {
   readPackedFile,
   verifyCommonJsCompiles,
   stripExistingMarkerBlock,
-  repackAsar
+  compactJsForAsar,
+  repackAsar,
+  verifyAsarIntegrity
 } = require('./src/asar-codec.cjs');
 
 const ROOT_DIR = __dirname;
@@ -46,10 +48,10 @@ function loadPayloadsWithConfig(config) {
     marker: config.marker,
     modRootDir: ROOT_DIR
   })};\n`;
-  const livePreloadLoader = `;(()=>{try{const c=globalThis.__AGY_SIDEBAR_MOD_CONFIG__;if(c&&c.modRootDir){const p=require('path').join(c.modRootDir,'src','payload-preload.js'),f=require('fs');if(f.existsSync(p)){require('vm').compileFunction(f.readFileSync(p,'utf8'),['exports','require','module','__filename','__dirname'],{filename:p})(exports,require,module,p,c.modRootDir);globalThis.__AGY_PRELOAD_LIVE_LOADED__=true;}}}catch{}})();\n`;
+  const livePreloadSyncLoader = `;(()=>{let ok=false;try{const e=typeof electron_1!=='undefined'?electron_1:require('electron');const r=e&&e.ipcRenderer&&typeof e.ipcRenderer.sendSync==='function'?e.ipcRenderer.sendSync('agy-sidebar-toggle:get-live-preload-sync'):null;if(r&&r.ok&&typeof r.code==='string'&&r.code.length>0){if(r.config)globalThis.__AGY_SIDEBAR_MOD_CONFIG__=r.config;new Function('require','electron_1',r.code)(require,e);ok=true;}}catch(err){console.error('[agy-sidebar-toggle] Live preload sync error:',err);}globalThis.__AGY_PRELOAD_LIVE_LOADED__=ok;})();\n`;
   const rawPreloadBody = fs.readFileSync(PRELOAD_PAYLOAD_PATH, 'utf8');
   return {
-    preloadPayload: `${configBanner}${livePreloadLoader}if(!globalThis.__AGY_PRELOAD_LIVE_LOADED__){\n${rawPreloadBody}\n}\n`,
+    preloadPayload: `${configBanner}${livePreloadSyncLoader}if(!globalThis.__AGY_PRELOAD_LIVE_LOADED__){\n${rawPreloadBody}\n}\n`,
     mainPayload: configBanner + fs.readFileSync(MAIN_PAYLOAD_PATH, 'utf8')
   };
 }
@@ -114,12 +116,15 @@ function inspectTargetArchive(archiveBytes, archivePath, preloadPayload, mainPay
     const cleanPreload = stripExistingMarkerBlock(rawPreload, marker);
     const cleanMain = stripExistingMarkerBlock(rawMain, marker);
 
-    const preloadCheck = verifyCommonJsCompiles(`${cleanPreload}\n\n${marker}\n${preloadPayload}`, 'dist/preload.js');
+    const compactedPreload = typeof compactJsForAsar === 'function' ? compactJsForAsar(preloadPayload) : preloadPayload;
+    const compactedMain = typeof compactJsForAsar === 'function' ? compactJsForAsar(mainPayload) : mainPayload;
+
+    const preloadCheck = verifyCommonJsCompiles(`${cleanPreload}\n\n${marker}\n${compactedPreload}`, 'dist/preload.js');
     if (!preloadCheck.ok) {
       errors.push(`Patched dist/preload.js failed syntax check: ${preloadCheck.error}`);
     }
 
-    const mainCheck = verifyCommonJsCompiles(`${cleanMain}\n\n${marker}\n${mainPayload}`, 'dist/main.js');
+    const mainCheck = verifyCommonJsCompiles(`${cleanMain}\n\n${marker}\n${compactedMain}`, 'dist/main.js');
     if (!mainCheck.ok) {
       errors.push(`Patched dist/main.js failed syntax check: ${mainCheck.error}`);
     }
@@ -166,9 +171,30 @@ function runVerify(paths, config) {
   }
 
   const { preloadPayload, mainPayload } = loadPayloadsWithConfig(config);
+  const liveBytes = fs.readFileSync(paths.archive);
+  try {
+    verifyAsarIntegrity(liveBytes);
+  } catch (err) {
+    console.error(`Live app.asar failed binary integrity check: ${err.message}`);
+    process.exit(1);
+  }
+
+  const liveInfo = inspectTargetArchive(liveBytes, paths.archive, preloadPayload, mainPayload, config.marker);
+  if (liveInfo.alreadyInstalled && fs.existsSync(paths.receipt)) {
+    try {
+      const receipt = JSON.parse(fs.readFileSync(paths.receipt, 'utf8'));
+      const liveSha = sha256(liveBytes);
+      if (receipt.patchedSha256 && receipt.patchedSha256 !== liveSha) {
+        console.warn(
+          `Warning: Live app.asar SHA-256 (${liveSha.slice(0, 12)}...) differs from receipt (${receipt.patchedSha256.slice(0, 12)}...); run install to sync.`
+        );
+      }
+    } catch {}
+  }
+
   const sourceBytes = fs.existsSync(paths.backup)
     ? fs.readFileSync(paths.backup)
-    : fs.readFileSync(paths.archive);
+    : liveBytes;
 
   const info = inspectTargetArchive(sourceBytes, paths.archive, preloadPayload, mainPayload, config.marker);
   if (info.errors.length > 0) {
@@ -176,14 +202,26 @@ function runVerify(paths, config) {
     process.exit(1);
   }
 
+  let targetPreloadSize = 0;
+  let targetMainSize = 0;
+  if (liveInfo.alreadyInstalled) {
+    try {
+      const liveEntries = Object.fromEntries(collectFileEntries(parseAsar(liveBytes).header));
+      targetMainSize = liveEntries['dist/main.js']?.size || 0;
+      targetPreloadSize = liveEntries['dist/preload.js']?.size || 0;
+    } catch {}
+  }
+
   const repacked = repackAsar(sourceBytes, {
     preloadAppendix: preloadPayload,
     mainAppendix: mainPayload,
-    marker: config.marker
+    marker: config.marker,
+    targetPreloadSize,
+    targetMainSize
   });
 
   console.log(
-    `Verified OK: Antigravity bundle ${info.version} (${sourceBytes.length} bytes -> ${repacked.length} bytes, SHA-256 ${sha256(repacked).slice(0, 12)}...)`
+    `Verified OK: Antigravity bundle ${info.version} (live ${liveBytes.length} bytes, repack ${sourceBytes.length} -> ${repacked.length} bytes, SHA-256 ${sha256(liveBytes).slice(0, 12)}...)`
   );
 }
 
@@ -212,6 +250,7 @@ function runInstall(paths, config) {
   // Determine the clean unpatched baseline buffer and ensure a verified backup is saved on disk.
   let baselineBytes = currentBytes;
   let targetPreloadSize = 0;
+  let targetMainSize = 0;
   if (!currentInfo.alreadyInstalled) {
     if (fs.existsSync(paths.backup)) {
       // If Antigravity updated since the last backup, rotate the old backup so we never lose the new stock archive.
@@ -233,9 +272,8 @@ function runInstall(paths, config) {
   } else {
     try {
       const currentEntries = Object.fromEntries(collectFileEntries(parseAsar(currentBytes).header));
-      if (currentEntries['dist/preload.js']?.size) {
-        targetPreloadSize = currentEntries['dist/preload.js'].size;
-      }
+      targetMainSize = currentEntries['dist/main.js']?.size || 0;
+      targetPreloadSize = currentEntries['dist/preload.js']?.size || 0;
     } catch {}
     if (fs.existsSync(paths.backup)) {
       baselineBytes = fs.readFileSync(paths.backup);
@@ -246,7 +284,8 @@ function runInstall(paths, config) {
     preloadAppendix: preloadPayload,
     mainAppendix: mainPayload,
     marker: config.marker,
-    targetPreloadSize
+    targetPreloadSize,
+    targetMainSize
   });
 
   // Write via temporary file and atomic rename (with direct write fallback if Windows holds a rename handle).

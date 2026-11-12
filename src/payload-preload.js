@@ -230,9 +230,11 @@
       const fallbackReveal = () => {
         try {
           const normalized = folderPath.replace(/\\/g, '/').replace(/^\/+/, '');
-          const fileUrl = /^[a-zA-Z]:/.test(normalized)
-            ? 'file:///' + encodeURI(normalized)
-            : 'file:///' + encodeURI(normalized);
+          const encodedSegments = normalized
+            .split('/')
+            .map((seg, idx) => (idx === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+            .join('/');
+          const fileUrl = 'file:///' + encodedSegments;
           void ipcRenderer.invoke('shell:reveal-in-file-picker', fileUrl).catch(() => undefined);
         } catch {}
       };
@@ -330,6 +332,7 @@
 
     let cachedReduxStore = null;
     let cachedServices = null;
+    let cachedSettingsProvider = null;
     let reduxStoreSubscribed = false;
     let isSyncingConversationOrder = false;
     let lastProcessedSummariesRef = null;
@@ -338,6 +341,7 @@
     let quotaGroupsCache = null;
     let quotaFetchInFlight = null;
     let lastQuotaFetchTs = 0;
+    let lastExpiredQuotaRefreshTs = 0;
     let popoverPinnedOpen = false;
     let popoverHoverTimer = null;
 
@@ -369,19 +373,41 @@
           if (!cascadeId && typeof props.cascadeId === 'string' && props.cascadeId) {
             cascadeId = props.cascadeId;
           }
-          if (!cachedReduxStore) {
-            if (props.store && typeof props.store.getState === 'function') {
-              cachedReduxStore = props.store;
-            } else if (props.value && props.value.store && typeof props.value.store.getState === 'function') {
-              cachedReduxStore = props.value.store;
-            }
+          const candidateStore =
+            props.store && typeof props.store.getState === 'function'
+              ? props.store
+              : props.value && props.value.store && typeof props.value.store.getState === 'function'
+                ? props.value.store
+                : null;
+          if (candidateStore && candidateStore !== cachedReduxStore) {
+            cachedReduxStore = candidateStore;
+            reduxStoreSubscribed = false;
           }
-          if (!cachedServices) {
-            if (props.services && props.services.core) {
-              cachedServices = props.services;
-            } else if (props.value && props.value.core && props.value.core.cloudCodeService) {
-              cachedServices = props.value;
+          const candidateServices =
+            props.services && props.services.core
+              ? props.services
+              : props.value && props.value.core && props.value.core.cloudCodeService
+                ? props.value
+                : null;
+          if (candidateServices && candidateServices !== cachedServices) {
+            if (cachedServices) {
+              quotaGroupsCache = null;
             }
+            cachedServices = candidateServices;
+          }
+          const candidateSettingsProvider =
+            props.settingsProvider &&
+            typeof props.settingsProvider.getPrefValue === 'function' &&
+            typeof props.settingsProvider.setPrefValue === 'function'
+              ? props.settingsProvider
+              : props.value &&
+                  typeof props.value === 'object' &&
+                  typeof props.value.getPrefValue === 'function' &&
+                  typeof props.value.setPrefValue === 'function'
+                ? props.value
+                : null;
+          if (candidateSettingsProvider && candidateSettingsProvider !== cachedSettingsProvider) {
+            cachedSettingsProvider = candidateSettingsProvider;
           }
           if (!modelContext && props.value && typeof props.value === 'object' && ('selectedModel' in props.value || 'modelOptions' in props.value)) {
             modelContext = props.value;
@@ -406,7 +432,7 @@
      * Ensures `cachedReduxStore` and `cachedServices` are populated by inspecting mounted elements.
      */
     function ensureCoreContexts() {
-      if (cachedReduxStore && cachedServices) {
+      if (cachedReduxStore && cachedServices && cachedSettingsProvider) {
         return;
       }
       const probeSelectors = [
@@ -422,7 +448,7 @@
         const el = document.querySelector(probeSelectors[i]);
         if (el) {
           inspectFiberAncestors(el);
-          if (cachedReduxStore && cachedServices) {
+          if (cachedReduxStore && cachedServices && cachedSettingsProvider) {
             return;
           }
         }
@@ -728,19 +754,23 @@
         try {
           window.postMessage({ type: OPEN_FOLDER_EVENT, folderPath, cascadeId }, '*');
         } catch {}
+        let closedViaContext = false;
         if (info.menuContext && typeof info.menuContext.setIsOpen === 'function') {
           try {
             info.menuContext.setIsOpen(false);
+            closedViaContext = true;
           } catch {}
         }
-        document.dispatchEvent(
-          new KeyboardEvent('keydown', {
-            key: 'Escape',
-            code: 'Escape',
-            bubbles: true,
-            cancelable: true
-          })
-        );
+        if (!closedViaContext) {
+          document.dispatchEvent(
+            new KeyboardEvent('keydown', {
+              key: 'Escape',
+              code: 'Escape',
+              bubbles: true,
+              cancelable: true
+            })
+          );
+        }
       };
 
       btn.addEventListener('click', activateOpenFolder);
@@ -815,6 +845,28 @@
     }
 
     /**
+     * Returns true when any cached quota bucket's reset timestamp has already elapsed (`<= Date.now()`),
+     * indicating that `retrieveUserQuotaSummary` should bypass cached language-server state (`forceRefresh = true`).
+     */
+    function hasExpiredQuotaBucket() {
+      if (!Array.isArray(quotaGroupsCache) || quotaGroupsCache.length === 0) return false;
+      const now = Date.now();
+      for (let i = 0; i < quotaGroupsCache.length; i++) {
+        const grp = quotaGroupsCache[i];
+        const buckets = grp && Array.isArray(grp.buckets) ? grp.buckets : [];
+        for (let j = 0; j < buckets.length; j++) {
+          const b = buckets[j];
+          if (!b || b.disabled) continue;
+          const rDate = parseResetDate(b.resetTime);
+          if (rDate && rDate.getTime() <= now) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    /**
      * Fetches quota groups from `cloudCodeService.retrieveUserQuotaSummary`.
      */
     function fetchQuotaGroups(forceRefresh) {
@@ -833,29 +885,60 @@
       }
 
       lastQuotaFetchTs = now;
-      quotaFetchInFlight = Promise.resolve()
+      const requestPromise = Promise.resolve()
         .then(() => ccs.retrieveUserQuotaSummary(undefined, Boolean(forceRefresh)))
         .then((res) => {
           const groups = (res && res.response && Array.isArray(res.response.groups) ? res.response.groups : []).filter(
             (gItem) => gItem && Array.isArray(gItem.buckets) && gItem.buckets.length > 0
           );
           quotaGroupsCache = groups;
+          if (quotaFetchInFlight === requestPromise) {
+            quotaFetchInFlight = null;
+          }
           updateUsageLimitPillUI();
           return groups;
         })
-        .catch(() => quotaGroupsCache || [])
-        .finally(() => {
-          quotaFetchInFlight = null;
+        .catch(() => {
+          if (quotaFetchInFlight === requestPromise) {
+            quotaFetchInFlight = null;
+          }
+          return quotaGroupsCache || [];
         });
 
-      return quotaFetchInFlight;
+      quotaFetchInFlight = requestPromise;
+      return requestPromise;
+    }
+
+    function escapeHtml(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
     }
 
     /**
-     * Checks whether a group/bucket/model name belongs to Gemini vs Claude/other models.
+     * Checks whether a group/bucket/model name belongs to Gemini (including Carbon / Argon codenames)
+     * vs Claude/other models.
      */
     function isGeminiText(str) {
-      return Boolean(str && String(str).toLowerCase().indexOf('gemini') !== -1);
+      if (!str) return false;
+      const s = String(str).toLowerCase();
+      return (
+        s.indexOf('gemini') !== -1 ||
+        /\b(carbon|argon|m417|m418|m419|m427|m437|m438|m670)\b/.test(s)
+      );
+    }
+
+    function detectGeminiSubTier(str) {
+      if (!str) return null;
+      const s = String(str).toLowerCase();
+      if (/\b(carbon|m427|m437|m438|m670)\b/.test(s)) return 'carbon';
+      if (/\b(argon|m417|m418|m419)\b/.test(s)) return 'argon';
+      if (s.indexOf('flash') !== -1) return 'flash';
+      if (s.indexOf('pro') !== -1) return 'pro';
+      return null;
     }
 
     function isNonGeminiText(str) {
@@ -869,12 +952,23 @@
 
     /**
      * Collects Gemini 5-hour and 7-day (weekly) quota summaries for the top-bar pill
-     * while retaining all 4 quota buckets (Gemini + Claude/other models) in `rows` for the hover popover.
+     * while retaining all quota buckets (Gemini Carbon/Argon/Pro/Flash + Claude/other models) in `rows`.
      */
     function collectUsageSummary() {
       let selectedModel = null;
       let modelOptions = [];
-      const triggerEl = document.querySelector('[data-testid="model-selector-trigger"]');
+      const triggers = document.querySelectorAll('[data-testid="model-selector-trigger"]');
+      const activeEl = document.activeElement;
+      let triggerEl = triggers.length > 0 ? triggers[triggers.length - 1] : null;
+      if (activeEl && triggers.length > 1) {
+        for (let i = 0; i < triggers.length; i++) {
+          const pane = triggers[i].closest('.agy-sheet, [data-pane-id]');
+          if (pane && pane.contains(activeEl)) {
+            triggerEl = triggers[i];
+            break;
+          }
+        }
+      }
       if (triggerEl) {
         const info = inspectFiberAncestors(triggerEl);
         if (info.modelContext) {
@@ -883,10 +977,14 @@
         }
       }
 
+      const selectedModelText = selectedModel
+        ? String((selectedModel.label || '') + ' ' + (selectedModel.modelId || '') + ' ' + (selectedModel.value || ''))
+        : '';
       const selectedIsGemini =
-        selectedModel && isGeminiText(selectedModel.label) && !isNonGeminiText(selectedModel.label);
-      const selectedGeminiTier =
-        selectedIsGemini && String(selectedModel.label).toLowerCase().indexOf('flash') !== -1 ? 'flash' : 'pro';
+        selectedModel && isGeminiText(selectedModelText) && !isNonGeminiText(selectedModelText);
+      const selectedGeminiTier = selectedIsGemini
+        ? detectGeminiSubTier(selectedModelText) || 'pro'
+        : 'pro';
 
       const rows = [];
       let primaryFraction = null;
@@ -904,6 +1002,11 @@
       let fallbackWeeklyResetDate = null;
       let fallbackWeeklyLabel = 'Gemini (7d limit)';
       let fallbackWeeklyIsExplicit = false;
+      let hasExpiredBucket = false;
+
+      // Third-party (Claude / GPT / other non-Gemini) buckets. The pill swaps to these only when
+      // the Gemini quota is exhausted, so the user can see what they still have left to work with.
+      const thirdPartyBuckets = [];
 
       if (Array.isArray(quotaGroupsCache) && quotaGroupsCache.length > 0) {
         for (let i = 0; i < quotaGroupsCache.length; i++) {
@@ -942,6 +1045,9 @@
                   ? b.remainingFraction
                   : null;
             const rDate = parseResetDate(b.resetTime);
+            if (rDate && rDate.getTime() <= Date.now()) {
+              hasExpiredBucket = true;
+            }
             const winStr = String((b && b.window) || '').trim().toLowerCase();
             const metaStr = String(
               grpText +
@@ -976,14 +1082,16 @@
 
             const isWeeklyBucket =
               isExplicitWeekly ||
-              (!isExplicitFiveHour &&
-                (Boolean(rDate && rDate.getTime() - Date.now() > 6 * 3600 * 1000) ||
-                  (validBuckets.length === 2 && j === 1)));
+              (!isExplicitFiveHour && Boolean(rDate && rDate.getTime() - Date.now() > 6 * 3600 * 1000));
 
+            const bucketTier = detectGeminiSubTier(metaStr);
             const matchesPreferredTier =
               isExplicitGemini &&
-              (metaStr.indexOf(selectedGeminiTier) !== -1 ||
-                (metaStr.indexOf('pro') === -1 && metaStr.indexOf('flash') === -1));
+              (bucketTier === selectedGeminiTier ||
+                (bucketTier === 'pro' && (selectedGeminiTier === 'carbon' || selectedGeminiTier === 'argon')) ||
+                bucketTier === null);
+
+            const isExactSubTierMatch = isExplicitGemini && bucketTier === selectedGeminiTier;
 
             const title = grp.displayName
               ? validBuckets.length > 1
@@ -1001,10 +1109,21 @@
               subtext: formatResetCountdown(rDate, true) || b.description || ''
             });
 
-            // Top-bar pill only tracks Gemini 5-hour and 7-day buckets
+            // Collect third-party buckets; the 5h and weekly pair is chosen after the loop.
+            if (isNonGeminiBucket && frac !== null) {
+              thirdPartyBuckets.push({
+                fraction: frac,
+                resetDate: rDate,
+                label: title,
+                group: grp.displayName || '',
+                isWeekly: isWeeklyBucket
+              });
+            }
+
+            // Top-bar pill tracks Gemini 5-hour and 7-day buckets, preferring exact Carbon/Argon/Pro/Flash matches
             if (!isNonGeminiBucket && frac !== null) {
               if (isWeeklyBucket) {
-                if (matchesPreferredTier && weeklyFraction === null) {
+                if (matchesPreferredTier && (weeklyFraction === null || isExactSubTierMatch)) {
                   weeklyFraction = frac;
                   weeklyResetDate = rDate;
                   weeklyLabel = title;
@@ -1020,7 +1139,7 @@
                   fallbackWeeklyLabel = title;
                 }
               } else {
-                if (matchesPreferredTier && primaryFraction === null) {
+                if (matchesPreferredTier && (primaryFraction === null || isExactSubTierMatch)) {
                   primaryFraction = frac;
                   primaryResetDate = rDate;
                   primaryLabel = title;
@@ -1053,16 +1172,35 @@
         weeklyLabel = fallbackWeeklyLabel;
       }
 
-      // Fallback to Gemini model options only if quotaGroupsCache has not resolved yet
+      // Auto-refresh expired quota windows (`Resets in <1m`) via `forceRefresh = true`, throttled to once per 15s
+      if (hasExpiredBucket && !quotaFetchInFlight && Date.now() - lastExpiredQuotaRefreshTs > 15000) {
+        lastExpiredQuotaRefreshTs = Date.now();
+        setTimeout(() => {
+          fetchQuotaGroups(true);
+        }, 250);
+      }
+
+      // Only fall back to `selectedModel.quotaInfo` before `quotaGroupsCache` populates Gemini buckets;
+      // `selectedModel.quotaInfo` holds the most restrictive window across all buckets (often the weekly limit),
+      // so overwriting `primaryFraction` with it would duplicate the weekly quota into the 5-hour slot.
       if (
         primaryFraction === null &&
+        weeklyFraction === null &&
         selectedIsGemini &&
         selectedModel.quotaInfo &&
         typeof selectedModel.quotaInfo.remainingFraction === 'number'
       ) {
-        primaryFraction = selectedModel.quotaInfo.remainingFraction;
-        primaryResetDate = parseResetDate(selectedModel.quotaInfo.resetTime);
-        primaryLabel = selectedModel.label;
+        const modelResetDate = parseResetDate(selectedModel.quotaInfo.resetTime);
+        const modelIsWeekly = Boolean(modelResetDate && modelResetDate.getTime() - Date.now() > 6 * 3600 * 1000);
+        if (modelIsWeekly) {
+          weeklyFraction = selectedModel.quotaInfo.remainingFraction;
+          weeklyResetDate = modelResetDate;
+          weeklyLabel = selectedModel.label;
+        } else {
+          primaryFraction = selectedModel.quotaInfo.remainingFraction;
+          primaryResetDate = modelResetDate;
+          primaryLabel = selectedModel.label;
+        }
       }
 
       if (rows.length === 0 && modelOptions.length > 0) {
@@ -1073,36 +1211,81 @@
           if (m.quotaInfo && typeof m.quotaInfo.remainingFraction === 'number') {
             seenLabels.add(m.label);
             const rDate = parseResetDate(m.quotaInfo.resetTime);
+            const mIsWeekly = Boolean(rDate && rDate.getTime() - Date.now() > 6 * 3600 * 1000);
             const mIsGemini = isGeminiText(m.label) && !isNonGeminiText(m.label);
             rows.push({
               title: m.label,
               fraction: m.quotaInfo.remainingFraction,
               resetDate: rDate,
-              isWeekly: false,
+              isWeekly: mIsWeekly,
               isExplicitGemini: mIsGemini,
               isNonGeminiBucket: !mIsGemini,
               subtext: formatResetCountdown(rDate, true)
             });
-            if (mIsGemini && primaryFraction === null) {
-              primaryFraction = m.quotaInfo.remainingFraction;
-              primaryResetDate = rDate;
-              primaryLabel = m.label;
+            if (mIsGemini && !selectedIsGemini) {
+              if (mIsWeekly && weeklyFraction === null) {
+                weeklyFraction = m.quotaInfo.remainingFraction;
+                weeklyResetDate = rDate;
+                weeklyLabel = m.label;
+              } else if (!mIsWeekly && primaryFraction === null) {
+                primaryFraction = m.quotaInfo.remainingFraction;
+                primaryResetDate = rDate;
+                primaryLabel = m.label;
+              }
             }
           }
         }
       }
 
-      // Order Gemini rows first in the hover popover, followed by the other 2 model rows
+      // Gemini exhausted -> swap the pill to the third-party bucket.
+      // Gemini counts as exhausted when EITHER its 5h or weekly window shows 0% (rounded), because
+      // either one blocks Gemini models. The swap undoes itself on the next refresh after Gemini
+      // resets, since the expired-bucket auto-refresh above re-fetches quota at reset time.
+      const isEmpty = (f) => typeof f === 'number' && Math.round(f * 100) <= 0;
+      const geminiExhausted = isEmpty(primaryFraction) || isEmpty(weeklyFraction);
+      let showingThirdParty = false;
+      let thirdPartyGroup = '';
+      if (geminiExhausted && thirdPartyBuckets.length > 0) {
+        // Anchor on the first third-party group, then take its 5h and weekly buckets so the pill
+        // never mixes limits from two different providers.
+        thirdPartyGroup = thirdPartyBuckets[0].group;
+        const sameGroup = thirdPartyBuckets.filter((t) => t.group === thirdPartyGroup);
+        const tpPrimary = sameGroup.find((t) => !t.isWeekly) || null;
+        const tpWeekly = sameGroup.find((t) => t.isWeekly) || null;
+        showingThirdParty = true;
+        primaryFraction = tpPrimary ? tpPrimary.fraction : null;
+        primaryResetDate = tpPrimary ? tpPrimary.resetDate : null;
+        primaryLabel = tpPrimary ? tpPrimary.label : thirdPartyGroup;
+        weeklyFraction = tpWeekly ? tpWeekly.fraction : null;
+        weeklyResetDate = tpWeekly ? tpWeekly.resetDate : null;
+        weeklyLabel = tpWeekly ? tpWeekly.label : thirdPartyGroup;
+      }
+
+      // Order Gemini rows before non-Gemini rows, and within each group order 5h limits before Weekly limits
+      // so the popover matches the top-bar pill's left-to-right `5h | Weekly` layout.
       rows.sort((a, b) => {
         if (Boolean(a.isExplicitGemini) !== Boolean(b.isExplicitGemini)) {
           return a.isExplicitGemini ? -1 : 1;
         }
+        if (Boolean(a.isWeekly) !== Boolean(b.isWeekly)) {
+          return a.isWeekly ? 1 : -1;
+        }
         return 0;
       });
 
-      // Also check if native context window indicator is mounted
+      // Read context window usage from active pane indicator
       let contextPct = null;
-      const ctxIndicator = document.querySelector('[data-testid="context-usage-indicator"]');
+      const indicators = document.querySelectorAll('[data-testid="context-usage-indicator"]');
+      let ctxIndicator = indicators.length > 0 ? indicators[indicators.length - 1] : null;
+      if (activeEl && indicators.length > 1) {
+        for (let i = 0; i < indicators.length; i++) {
+          const pane = indicators[i].closest('.agy-sheet, [data-pane-id]');
+          if (pane && pane.contains(activeEl)) {
+            ctxIndicator = indicators[i];
+            break;
+          }
+        }
+      }
       if (ctxIndicator && ctxIndicator.textContent) {
         const m = ctxIndicator.textContent.match(/(\d+)\s*%/);
         if (m) {
@@ -1111,13 +1294,19 @@
       }
 
       return {
-        selectedModelLabel: selectedIsGemini ? selectedModel.label : primaryLabel,
+        selectedModelLabel: showingThirdParty
+          ? thirdPartyGroup
+          : selectedIsGemini
+            ? selectedModel.label
+            : primaryLabel,
         primaryFraction,
         primaryResetDate,
         primaryLabel,
         weeklyFraction,
         weeklyResetDate,
         weeklyLabel,
+        showingThirdParty,
+        thirdPartyGroup,
         rows,
         contextPct
       };
@@ -1201,42 +1390,48 @@
             '<div class="agy-up-row">' +
             '<div class="agy-up-row-top">' +
             '<span class="agy-up-row-name">' +
-            row.title +
+            escapeHtml(row.title) +
             '</span>' +
             '<span class="agy-up-row-pct">' +
-            pctText +
+            escapeHtml(pctText) +
             buildQuotaRingSvg(row.fraction, 14) +
             '</span>' +
             '</div>' +
-            (row.subtext ? '<div class="agy-up-row-sub">' + row.subtext + '</div>' : '') +
+            (row.subtext ? '<div class="agy-up-row-sub">' + escapeHtml(row.subtext) + '</div>' : '') +
             '</div>';
         }
         html += '</div>';
-      } else if (typeof summary.primaryFraction === 'number') {
-        const pct = Math.round(summary.primaryFraction * 100);
-        const sub = formatResetCountdown(summary.primaryResetDate, true);
+      } else if (typeof summary.primaryFraction === 'number' || typeof summary.weeklyFraction === 'number') {
+        const singleFrac =
+          typeof summary.primaryFraction === 'number' ? summary.primaryFraction : summary.weeklyFraction;
+        const singleReset =
+          typeof summary.primaryFraction === 'number' ? summary.primaryResetDate : summary.weeklyResetDate;
+        const pct = Math.round(singleFrac * 100);
+        const sub = formatResetCountdown(singleReset, true);
         html +=
           '<div class="agy-up-list">' +
           '<div class="agy-up-row">' +
           '<div class="agy-up-row-top">' +
           '<span class="agy-up-row-name">' +
-          (summary.selectedModelLabel || 'Current Model') +
+          escapeHtml(summary.selectedModelLabel || 'Current Model') +
           '</span>' +
           '<span class="agy-up-row-pct">' +
           pct +
           '% left' +
-          buildQuotaRingSvg(summary.primaryFraction, 14) +
+          buildQuotaRingSvg(singleFrac, 14) +
           '</span>' +
           '</div>' +
-          (sub ? '<div class="agy-up-row-sub">' + sub + '</div>' : '') +
+          (sub ? '<div class="agy-up-row-sub">' + escapeHtml(sub) + '</div>' : '') +
           '</div>' +
           '</div>';
       } else {
         html +=
           '<div class="agy-up-empty">' +
-          (summary.selectedModelLabel
-            ? summary.selectedModelLabel + ' (100% quota available)'
-            : '100% quota available') +
+          escapeHtml(
+            summary.selectedModelLabel
+              ? summary.selectedModelLabel + ' (100% quota available)'
+              : '100% quota available'
+          ) +
           '</div>';
       }
 
@@ -1258,17 +1453,29 @@
           e.stopPropagation();
           refreshBtn.textContent = 'Refreshing...';
           fetchQuotaGroups(true).then(() => {
-            renderUsagePopover(anchorBtn);
+            const liveAnchor =
+              anchorBtn && anchorBtn.isConnected
+                ? anchorBtn
+                : document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+            renderUsagePopover(liveAnchor);
           });
         });
       }
 
-      if (anchorBtn) {
-        const rect = anchorBtn.getBoundingClientRect();
-        const topPx = Math.round(rect.bottom + 6);
-        const rightPx = Math.max(8, Math.round(window.innerWidth - rect.right));
-        popover.style.top = topPx + 'px';
-        popover.style.right = rightPx + 'px';
+      const resolvedAnchor =
+        anchorBtn && anchorBtn.isConnected
+          ? anchorBtn
+          : document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+      if (resolvedAnchor) {
+        const rect = resolvedAnchor.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const topPx = Math.round(rect.bottom + 6);
+          const popWidth = popover.offsetWidth || 364;
+          const maxRight = Math.max(8, window.innerWidth - popWidth - 8);
+          const rightPx = Math.max(8, Math.min(maxRight, Math.round(window.innerWidth - rect.right)));
+          popover.style.top = topPx + 'px';
+          popover.style.right = rightPx + 'px';
+        }
       }
       popover.setAttribute('data-visible', 'true');
     }
@@ -1293,23 +1500,50 @@
       if (pills.length === 0) return;
 
       const summary = collectUsageSummary();
-      const frac = typeof summary.primaryFraction === 'number' ? summary.primaryFraction : 1;
-      const pct = Math.round(frac * 100);
-      const resetShort = formatResetCountdown(summary.primaryResetDate, false);
-      const primaryText = resetShort ? pct + '% \u00b7 ' + resetShort : pct + '% left';
-
+      const hasPrimary = typeof summary.primaryFraction === 'number';
       const hasWeekly = typeof summary.weeklyFraction === 'number';
-      const weeklyFrac = hasWeekly ? summary.weeklyFraction : 1;
+
+      // When both 5h and Weekly buckets exist, display `5h | Weekly` side-by-side.
+      // When only a Weekly bucket exists (e.g. cold boot before quotaGroupsCache loads), display it alone
+      // rather than fabricating a 100% primary slot or duplicating the weekly bucket.
+      const leftFrac = hasPrimary ? summary.primaryFraction : hasWeekly ? summary.weeklyFraction : 1;
+      const leftResetDate = hasPrimary
+        ? summary.primaryResetDate
+        : hasWeekly
+          ? summary.weeklyResetDate
+          : null;
+      const showWeeklySlot = hasPrimary && hasWeekly;
+
+      const pct = Math.round(leftFrac * 100);
+      const resetShort = formatResetCountdown(leftResetDate, false);
+      const primaryText = resetShort
+        ? pct + '% \u00b7 ' + resetShort
+        : !hasPrimary && hasWeekly
+          ? pct + '% \u00b7 Wk'
+          : pct + '% left';
+
+      const weeklyFrac = showWeeklySlot ? summary.weeklyFraction : 1;
       const weeklyPct = Math.round(weeklyFrac * 100);
       const weeklyResetShort = formatResetCountdown(summary.weeklyResetDate, false);
-      const weeklyText = hasWeekly
+      const weeklyText = showWeeklySlot
         ? weeklyResetShort
           ? weeklyPct + '% \u00b7 ' + weeklyResetShort
           : weeklyPct + '% \u00b7 Wk'
         : '';
 
+      // Short provider tag shown at the left of the pill while it displays third-party quota,
+      // e.g. "Claude and GPT models" -> "Claude/GPT". Keeps the pill narrow in the title bar.
+      let providerTag = '';
+      if (summary.showingThirdParty) {
+        const g = String(summary.thirdPartyGroup || '').toLowerCase();
+        const names = [];
+        if (g.indexOf('claude') !== -1) names.push('Claude');
+        if (g.indexOf('gpt') !== -1) names.push('GPT');
+        providerTag = names.length > 0 ? names.join('/') : 'Other';
+      }
+
       const stateSignature =
-        primaryText + '|' + weeklyText + '|' + (summary.selectedModelLabel || '');
+        primaryText + '|' + weeklyText + '|' + (summary.selectedModelLabel || '') + '|' + providerTag;
 
       for (let i = 0; i < pills.length; i++) {
         const pill = pills[i];
@@ -1317,6 +1551,10 @@
           continue;
         }
         pill.setAttribute('data-usage-sig', stateSignature);
+        pill.setAttribute('data-provider', summary.showingThirdParty ? 'third-party' : 'gemini');
+        pill.title = summary.showingThirdParty
+          ? 'Gemini quota is used up. Showing ' + (summary.thirdPartyGroup || 'third-party') + ' limits until Gemini resets.'
+          : '';
         pill.setAttribute(
           'aria-label',
           'Usage limit: ' +
@@ -1325,26 +1563,34 @@
             (summary.selectedModelLabel ? ' (' + summary.selectedModelLabel + ')' : '')
         );
 
-        let inner =
+        let inner = providerTag
+          ? '<span class="agy-usage-provider-tag">' + escapeHtml(providerTag) + '</span>'
+          : '';
+        inner +=
           '<span class="inline-flex items-center gap-1.5">' +
-          buildQuotaRingSvg(frac, 14) +
+          buildQuotaRingSvg(leftFrac, 14) +
           '<span class="tabular-nums leading-none">' +
-          primaryText +
+          escapeHtml(primaryText) +
           '</span>' +
           '</span>';
 
-        if (hasWeekly) {
+        if (showWeeklySlot) {
           inner +=
             '<span aria-hidden="true" class="h-3.5 w-px bg-border mx-0.5 shrink-0"></span>' +
             '<span class="inline-flex items-center gap-1.5">' +
             buildQuotaRingSvg(weeklyFrac, 14) +
             '<span class="tabular-nums leading-none">' +
-            weeklyText +
+            escapeHtml(weeklyText) +
             '</span>' +
             '</span>';
         }
 
         pill.innerHTML = inner;
+      }
+
+      const openPopover = document.getElementById(USAGE_POPOVER_ID);
+      if (openPopover && openPopover.getAttribute('data-visible') === 'true') {
+        renderUsagePopover(pills[0]);
       }
     }
 
@@ -1389,7 +1635,12 @@
           clearTimeout(popoverHoverTimer);
           popoverHoverTimer = null;
         }
-        fetchQuotaGroups(false);
+        const forceExpired =
+          hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
+        if (forceExpired) {
+          lastExpiredQuotaRefreshTs = Date.now();
+        }
+        fetchQuotaGroups(forceExpired);
         renderUsagePopover(btn);
       });
       btn.addEventListener('mouseleave', () => {
@@ -1781,6 +2032,7 @@
 
     let observedComposerBox = null;
     let composerResizeObserver = null;
+    let observedBottomTerminalEl = null;
 
     /**
      * Lifts the floating `[data-testid="voice-dock"]` cleanly above the conversation composer
@@ -1821,10 +2073,31 @@
         );
       }
 
-      const composerBox =
-        document.getElementById('antigravity.agentSidePanelInputBox') ||
-        document.querySelector('[data-testid="agent-input-box"]');
-      if (!composerBox) return;
+      const dockRect = voiceDock.getBoundingClientRect();
+      if (dockRect.width <= 0 || dockRect.height <= 0) {
+        return;
+      }
+
+      const allComposers = document.querySelectorAll(
+        '#antigravity\\.agentSidePanelInputBox, [data-testid="agent-input-box"]'
+      );
+      let composerBox = null;
+      let composerRect = null;
+      for (let i = 0; i < allComposers.length; i++) {
+        const cand = allComposers[i];
+        const r = cand.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (!composerBox) {
+          composerBox = cand;
+          composerRect = r;
+        }
+        if (dockRect.right > r.left + 4 && dockRect.left < r.right - 4) {
+          composerBox = cand;
+          composerRect = r;
+          break;
+        }
+      }
+      if (!composerBox || !composerRect) return;
 
       if (typeof ResizeObserver === 'function' && observedComposerBox !== composerBox) {
         if (!composerResizeObserver) {
@@ -1841,17 +2114,34 @@
           composerResizeObserver.observe(composerBox);
         } catch {}
       }
-
-      const composerRect = composerBox.getBoundingClientRect();
-      const dockRect = voiceDock.getBoundingClientRect();
-      if (composerRect.width <= 0 || composerRect.height <= 0 || dockRect.width <= 0 || dockRect.height <= 0) {
-        return;
+      const bottomTermEl = document.getElementById('bottom-terminal-panel');
+      if (typeof ResizeObserver === 'function' && composerResizeObserver && observedBottomTerminalEl !== bottomTermEl) {
+        if (observedBottomTerminalEl) {
+          try {
+            composerResizeObserver.unobserve(observedBottomTerminalEl);
+          } catch {}
+        }
+        observedBottomTerminalEl = bottomTermEl;
+        if (bottomTermEl) {
+          try {
+            composerResizeObserver.observe(bottomTermEl);
+          } catch {}
+        }
       }
 
+      // Clamp horizontal position inside viewport when window shrinks or snaps
+      const maxLeft = Math.max(12, Math.round(window.innerWidth - dockRect.width - 12));
+      const rawLeft = Math.round(parseFloat(voiceDock.style.left) || dockRect.left);
+      const clampedLeft = Math.max(12, Math.min(maxLeft, rawLeft));
+
       const horizontalOverlap =
-        dockRect.right > composerRect.left + 4 && dockRect.left < composerRect.right - 4;
+        clampedLeft + dockRect.width > composerRect.left + 4 && clampedLeft < composerRect.right - 4;
       if (!horizontalOverlap) {
         voiceDock.removeAttribute('data-agy-auto-lifted');
+        if (voiceDock.style.left && Math.abs(rawLeft - clampedLeft) > 2) {
+          const curBot = Math.round(parseFloat(voiceDock.style.bottom) || window.innerHeight - dockRect.bottom);
+          updateVoiceDockReactPosition(voiceDock, { left: clampedLeft, bottom: Math.max(16, curBot) });
+        }
         return;
       }
 
@@ -1865,15 +2155,14 @@
           16,
           Math.min(Math.round(window.innerHeight - composerRect.top + 10), maxBottom)
         );
-        const currentLeft = Math.round(parseFloat(voiceDock.style.left) || dockRect.left);
         const currentBottom = Math.round(
           parseFloat(voiceDock.style.bottom) || window.innerHeight - dockRect.bottom
         );
 
         voiceDock.setAttribute('data-agy-auto-lifted', 'true');
-        if (Math.abs(currentBottom - targetBottom) > 2) {
+        if (Math.abs(currentBottom - targetBottom) > 2 || Math.abs(rawLeft - clampedLeft) > 2) {
           updateVoiceDockReactPosition(voiceDock, {
-            left: currentLeft,
+            left: clampedLeft,
             bottom: targetBottom
           });
         }
@@ -2073,6 +2362,9 @@
      * sidebar `Idle` list instead of letting `xm(summary)` (`projectsSortBy === "last_user_prompt"`)
      * or `projectsConversationOrder` (`projectsSortBy === "custom"`) drop them down.
      */
+    let hasSeededInitialConversationSnapshot = false;
+    let pendingOrderSyncScheduled = false;
+
     function syncFinishedConversationsToTop() {
       if (isSyncingConversationOrder) {
         return;
@@ -2090,7 +2382,12 @@
         reduxStoreSubscribed = true;
         try {
           cachedReduxStore.subscribe(() => {
-            syncFinishedConversationsToTop();
+            if (pendingOrderSyncScheduled || isSyncingConversationOrder) return;
+            pendingOrderSyncScheduled = true;
+            queueMicrotask(() => {
+              pendingOrderSyncScheduled = false;
+              syncFinishedConversationsToTop();
+            });
           });
         } catch {}
       }
@@ -2107,6 +2404,41 @@
       lastProcessedSummariesRef = summaries;
 
       const keys = Object.keys(summaries);
+      if (keys.length === 0) {
+        return;
+      }
+
+      // On initial snapshot hydration, only record currently active conversations without rewriting
+      // historical `lastUserInputTime` across idle conversations.
+      if (!hasSeededInitialConversationSnapshot) {
+        hasSeededInitialConversationSnapshot = true;
+        for (let i = 0; i < keys.length; i++) {
+          const cascadeId = keys[i];
+          const summary = summaries[cascadeId];
+          if (!summary || typeof summary !== 'object') continue;
+          if (summary.annotations && summary.annotations.archived) continue;
+          const meta = summary.trajectoryMetadata;
+          if (meta && (meta.parentConversationId || meta.isBattleModeFork)) continue;
+          const status = summary.status;
+          const hasWaiting = Array.isArray(summary.waitingSteps) && summary.waitingSteps.length > 0;
+          const isWorking = Boolean(
+            !summary.killed &&
+              (summary.notFullyIdle ||
+                status === 'CASCADE_RUN_STATUS_RUNNING' ||
+                status === 'CASCADE_RUN_STATUS_BUSY' ||
+                status === 'CASCADE_RUN_STATUS_CANCELING' ||
+                status === 2 ||
+                status === 3 ||
+                status === 4 ||
+                hasWaiting)
+          );
+          if (isWorking) {
+            activeConversationIds.add(cascadeId);
+          }
+        }
+        return;
+      }
+
       const pendingUpdates = [];
       const justFinishedIds = [];
 
@@ -2144,9 +2476,11 @@
         const wasWorking = activeConversationIds.has(cascadeId);
 
         if (isWorking) {
-          activeConversationIds.add(cascadeId);
-          if (modMs > 0 && modMs > userMs + 1000) {
-            pendingUpdates.push({ cascadeId, targetMs: modMs });
+          if (!wasWorking) {
+            activeConversationIds.add(cascadeId);
+            if (modMs > 0 && modMs > userMs + 1000) {
+              pendingUpdates.push({ cascadeId, targetMs: modMs });
+            }
           }
         } else if (wasWorking) {
           activeConversationIds.delete(cascadeId);
@@ -2155,8 +2489,6 @@
           if (finishMs > userMs + 500) {
             pendingUpdates.push({ cascadeId, targetMs: finishMs });
           }
-        } else if (modMs > 0 && modMs > userMs + 1000) {
-          pendingUpdates.push({ cascadeId, targetMs: modMs });
         }
       }
 
@@ -2206,6 +2538,8 @@
       }
     }
 
+    const CONTEXT_INDICATOR_DISABLED_MIGRATION_KEY = 'agy.contextIndicatorDisabled.v1';
+
     function ensureDefaultCustomFlagOverrides() {
       try {
         if (!window.localStorage) return;
@@ -2222,13 +2556,20 @@
         }
         const defaultFlags = {
           'enable-developer-mode': true,
-          'enable-context-usage-indicator': true,
+          'enable-context-usage-indicator': false,
           'enable-compact-slash-command': true,
           'enable-resource-manager': true,
           'enable-conversation-navigator': true,
           'enable-conversation-navigator-chapter-titles': true,
           'enable-input-autocomplete': true,
-          'markdown-table-v2': true
+          'markdown-table-v2': true,
+          'enable-aux-pane-redesign': true,
+          'enable-jetbox-terminal-v2': true,
+          'enable-bottom-terminal-panel': true,
+          'enable-conversation-forking': true,
+          'enable-fork-at-historical-step': true,
+          'enable-fork-in-new-worktree': true,
+          'enable-side-question-rework': true
         };
         let changed = false;
         // Force `enable-voice-remote: false` and `enable-voice-remote-control: false` because
@@ -2242,6 +2583,13 @@
         if (current['enable-voice-remote-control'] !== false) {
           current['enable-voice-remote-control'] = false;
           changed = true;
+        }
+        if (window.localStorage.getItem(CONTEXT_INDICATOR_DISABLED_MIGRATION_KEY) !== 'true') {
+          window.localStorage.setItem(CONTEXT_INDICATOR_DISABLED_MIGRATION_KEY, 'true');
+          if (current['enable-context-usage-indicator'] !== false) {
+            current['enable-context-usage-indicator'] = false;
+            changed = true;
+          }
         }
         for (const [flagName, defaultVal] of Object.entries(defaultFlags)) {
           if (typeof current[flagName] !== 'boolean') {
@@ -2271,19 +2619,110 @@
 
     ensureDefaultCustomFlagOverrides();
 
-    let hasInitializedContextIndicatorPref = false;
-    function ensureContextIndicatorPrefEnabled() {
-      if (hasInitializedContextIndicatorPref) return;
+    let hasCleanedLegacyContextLimits = false;
+    function cleanLegacyContextLimitStorage() {
+      if (hasCleanedLegacyContextLimits) return;
+      hasCleanedLegacyContextLimits = true;
       try {
-        if (!cachedServices) ensureCoreContexts();
-        const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
-        if (storageSvc && typeof storageSvc.get === 'function' && typeof storageSvc.store === 'function') {
-          hasInitializedContextIndicatorPref = true;
-          const existing = storageSvc.get('contextUsageIndicatorEnabled');
-          if (existing === undefined || existing === null) {
-            storageSvc.store('contextUsageIndicatorEnabled', 'true');
+        if (window.localStorage) {
+          window.localStorage.removeItem('agy.contextWindowLimit.v1');
+          window.localStorage.removeItem('agy.contextWindowLimitByConvo.v1');
+        }
+        if (window.nativeStorage && typeof window.nativeStorage.getItems === 'function' && typeof window.nativeStorage.updateItems === 'function') {
+          Promise.resolve(window.nativeStorage.getItems())
+            .then((items) => {
+              if (!items || typeof items !== 'object') return;
+              const updates = {};
+              let needsUpdate = false;
+              if ('agy.contextWindowLimit.v1' in items) {
+                updates['agy.contextWindowLimit.v1'] = null;
+                needsUpdate = true;
+              }
+              if ('agy.contextWindowLimitByConvo.v1' in items) {
+                updates['agy.contextWindowLimitByConvo.v1'] = null;
+                needsUpdate = true;
+              }
+              if (items[CONTEXT_INDICATOR_DISABLED_MIGRATION_KEY] !== 'true') {
+                updates[CONTEXT_INDICATOR_DISABLED_MIGRATION_KEY] = 'true';
+                updates.contextUsageIndicatorEnabled = 'false';
+                needsUpdate = true;
+              }
+              if (needsUpdate) {
+                void Promise.resolve(window.nativeStorage.updateItems(updates)).catch(() => undefined);
+              }
+            })
+            .catch(() => undefined);
+        }
+      } catch {}
+    }
+
+    const BOTTOM_TERMINAL_SEEDED_KEY = 'agy.bottomTerminalPlacementSeeded.v1';
+    let hasSeededBottomTerminalPlacement = false;
+    let bottomTerminalSeedTimer = null;
+
+    /**
+     * Seeds `terminalPlacement` to `"bottomPanel"` (`UserSettings.terminalPlacement = 2` via `jetboxWriteState`)
+     * once on first activation when `enable-bottom-terminal-panel` is enabled, recording a persistent marker
+     * in `storageService` (`app_storage.json`) so manual switches back to `Side Panel` in
+     * `Settings -> Appearance -> Terminal -> Terminal Placement` are never overwritten.
+     */
+    function ensureBottomTerminalPlacementDefault() {
+      if (hasSeededBottomTerminalPlacement || bottomTerminalSeedTimer !== null) return;
+      try {
+        if (window.localStorage) {
+          const rawFlags = window.localStorage.getItem('jetski.developer.customFlagOverrides');
+          if (rawFlags) {
+            const parsedFlags = JSON.parse(rawFlags);
+            if (parsedFlags && parsedFlags['enable-bottom-terminal-panel'] === false) {
+              hasSeededBottomTerminalPlacement = true;
+              return;
+            }
           }
         }
+        if (!cachedServices || !cachedSettingsProvider) {
+          ensureCoreContexts();
+        }
+        const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
+        if (
+          !storageSvc ||
+          typeof storageSvc.get !== 'function' ||
+          typeof storageSvc.store !== 'function' ||
+          !cachedSettingsProvider
+        ) {
+          return;
+        }
+        if (storageSvc.get(BOTTOM_TERMINAL_SEEDED_KEY) === 'true') {
+          hasSeededBottomTerminalPlacement = true;
+          return;
+        }
+        if (cachedSettingsProvider.getPrefValue('terminalPlacement') === 'bottomPanel') {
+          hasSeededBottomTerminalPlacement = true;
+          storageSvc.store(BOTTOM_TERMINAL_SEEDED_KEY, 'true');
+          return;
+        }
+        bottomTerminalSeedTimer = setTimeout(() => {
+          bottomTerminalSeedTimer = null;
+          try {
+            if (hasSeededBottomTerminalPlacement || !cachedSettingsProvider) return;
+            if (storageSvc.get(BOTTOM_TERMINAL_SEEDED_KEY) === 'true') {
+              hasSeededBottomTerminalPlacement = true;
+              return;
+            }
+            if (cachedSettingsProvider.getPrefValue('terminalPlacement') === 'bottomPanel') {
+              hasSeededBottomTerminalPlacement = true;
+              storageSvc.store(BOTTOM_TERMINAL_SEEDED_KEY, 'true');
+              return;
+            }
+            Promise.resolve(cachedSettingsProvider.setPrefValue('terminalPlacement', 'bottomPanel'))
+              .then(() => {
+                hasSeededBottomTerminalPlacement = true;
+                try {
+                  storageSvc.store(BOTTOM_TERMINAL_SEEDED_KEY, 'true');
+                } catch {}
+              })
+              .catch(() => undefined);
+          } catch {}
+        }, 650);
       } catch {}
     }
 
@@ -2622,14 +3061,13 @@
         }
       }
 
-      // 3. Last-word clause continuation (when the user just completed a word or added a space)
-      const lastWordMatch = linePrefix.match(/(?:^|\s)([a-zA-Z']+)(\s?)$/);
+      // 3. Last-word clause continuation (only after an explicit trailing space so partial identifiers complete via corpus.words)
+      const lastWordMatch = linePrefix.match(/(?:^|\s)([a-zA-Z']+)(\s+)$/);
       if (lastWordMatch && lastWordMatch[1]) {
         const lw = lastWordMatch[1].toLowerCase();
-        const hasTrailingSpace = lastWordMatch[2] === ' ';
         const lwCont = LAST_WORD_CONTINUATIONS[lw];
         if (lwCont) {
-          return hasTrailingSpace ? lwCont.replace(/^\s+/, '') : lwCont;
+          return lwCont.replace(/^\s+/, '');
         }
       }
 
@@ -2679,26 +3117,6 @@
      */
     const COMPACT_CONTAINER_TEST_ID = 'context-usage-compact-container';
     const COMPACT_BUTTON_TEST_ID = 'context-usage-compact-button';
-    const CONTEXT_LIMIT_SELECTOR_TEST_ID = 'context-usage-limit-selector';
-    const CONTEXT_LIMIT_OPTION_TEST_ID = 'context-usage-limit-option';
-    const CONTEXT_LIMIT_STORAGE_KEY = 'agy.contextWindowLimit.v1';
-    const CONTEXT_LIMIT_TIERS = [
-      {
-        limit: 256000,
-        label: '256K',
-        title: '256,000 tokens (Default — balanced speed, accuracy, and quota efficiency)'
-      },
-      {
-        limit: 500000,
-        label: '500K',
-        title: '500,000 tokens (Extended context for multi-file refactoring and large diffs)'
-      },
-      {
-        limit: 1000000,
-        label: '1M',
-        title: '1,000,000 tokens (Maximum hardware context for whole-repository and long-form analysis)'
-      }
-    ];
 
     let cachedAgentService = null;
     let cachedOptimisticTrajectory = null;
@@ -2710,80 +3128,14 @@
     const compactErrorByConvo = new Map();
 
     /**
-     * Reads the user's selected context window compaction threshold from `localStorage`
-     * (`256000` default, `500000`, or `1000000`).
+     * Observes `provider.setState` on loaded conversation providers only when the optional
+     * context indicator flag is manually turned on, without ever modifying `maxContextTokens`.
      */
-    function getConfiguredContextWindowLimit() {
-      try {
-        if (!window.localStorage) return 256000;
-        const raw = window.localStorage.getItem(CONTEXT_LIMIT_STORAGE_KEY);
-        const parsed = Number(raw);
-        if (parsed === 256000 || parsed === 500000 || parsed === 1000000) {
-          return parsed;
-        }
-      } catch {}
-      return 256000;
-    }
-
-    /**
-     * Persists the user's selected context window compaction threshold (`256000`, `500000`, or `1000000`)
-     * and immediately synchronizes all active conversation state providers and UI panels.
-     */
-    function setConfiguredContextWindowLimit(limit) {
-      if (limit !== 256000 && limit !== 500000 && limit !== 1000000) {
-        return;
-      }
-      try {
-        if (window.localStorage) {
-          window.localStorage.setItem(CONTEXT_LIMIT_STORAGE_KEY, String(limit));
-        }
-      } catch {}
-      syncContextWindowLimitToActiveConversations(cachedTrajectoriesContext);
-      syncCustomContextUsageIndicators();
-      customizeContextUsagePanel();
-      updateUsageLimitPillUI();
-    }
-
-    /**
-     * Applies `targetLimit` (`256000`, `500000`, or `1000000`) to `state.contextWindowUsage.maxContextTokens`
-     * while preserving `@bufbuild/protobuf` prototype and `$typeName`. Returns `state` unchanged
-     * if `maxContextTokens` already matches `targetLimit`.
-     */
-    function applyContextWindowLimitToState(state, targetLimit) {
-      if (
-        !state ||
-        typeof state !== 'object' ||
-        !state.contextWindowUsage ||
-        typeof state.contextWindowUsage !== 'object'
-      ) {
-        return state;
-      }
-      if (state.contextWindowUsage.maxContextTokens === targetLimit) {
-        return state;
-      }
-      const origUsage = state.contextWindowUsage;
-      const proto = Object.getPrototypeOf(origUsage);
-      const nextUsage = Object.assign(
-        proto ? Object.create(proto) : {},
-        origUsage,
-        { maxContextTokens: targetLimit }
-      );
-      return {
-        ...state,
-        contextWindowUsage: nextUsage
-      };
-    }
-
-    /**
-     * Wraps `provider.setState` on each loaded conversation provider in `PB.Provider` (`TVa`)
-     * and synchronizes `contextWindowUsage.maxContextTokens` to `getConfiguredContextWindowLimit()`
-     * so React's `useSyncExternalStore` (`QB` -> `Rl` -> `Vpc` -> `Upc`) immediately updates both
-     * `[data-testid="context-usage-indicator"]` and `[data-testid="context-usage-panel"]`.
-     */
-    function syncContextWindowLimitToActiveConversations(trajectoriesCtx) {
+    function observeTrajectoryStateUpdates(trajectoriesCtx) {
       const ctx = trajectoriesCtx || cachedTrajectoriesContext;
       if (!ctx || typeof ctx.getAgentStates !== 'function') return;
       cachedTrajectoriesContext = ctx;
+      if (!isContextUsageIndicatorEnabled()) return;
 
       let statesMap = null;
       try {
@@ -2791,7 +3143,6 @@
       } catch {}
       if (!statesMap || typeof statesMap.entries !== 'function') return;
 
-      const targetLimit = getConfiguredContextWindowLimit();
       for (const [, entry] of statesMap.entries()) {
         const provider = entry && entry.provider;
         if (
@@ -2805,32 +3156,25 @@
           provider._agySetStateWrapped = true;
           const origSetState = provider.setState.bind(provider);
           provider.setState = function (nextState) {
-            const res = origSetState(
-              applyContextWindowLimitToState(nextState, getConfiguredContextWindowLimit())
-            );
-            requestAnimationFrame(() => {
-              syncCustomContextUsageIndicators();
-              customizeContextUsagePanel();
-            });
+            const res = origSetState(nextState);
+            if (isContextUsageIndicatorEnabled()) {
+              requestAnimationFrame(() => {
+                syncCustomContextUsageIndicators();
+                customizeContextUsagePanel();
+              });
+            }
             return res;
           };
         }
-        try {
-          const curState = provider.getState();
-          const updatedState = applyContextWindowLimitToState(curState, targetLimit);
-          if (updatedState !== curState) {
-            provider.setState(updatedState);
-          }
-        } catch {}
       }
     }
 
     /**
      * Clones a `CascadeConfig` object without `$typeName` on the outer `CascadeConfig`,
-     * `CascadePlannerConfig`, `Experiments`, and `CheckpointConfig` wrappers so `@bufbuild/protobuf`'s
-     * `$b()` factory constructs genuine protobuf message instances with:
-     * - `plannerConfig.experiments.values["enable-compact-slash-command"] = true`
-     * - `checkpointConfig.maxTokenLimit = getConfiguredContextWindowLimit()` (`256000`, `500000`, or `1000000`)
+     * `CascadePlannerConfig`, and `Experiments` wrappers so `@bufbuild/protobuf`'s
+     * `$b()` factory constructs genuine protobuf message instances with
+     * `plannerConfig.experiments.values["enable-compact-slash-command"] = true`,
+     * leaving Antigravity's native default `checkpointConfig` untouched.
      */
     function buildCascadeConfigWithCompactExperiment(baseCfg) {
       const rawCfg = {};
@@ -2868,24 +3212,13 @@
       rawPlanner.experiments = rawExp;
       rawCfg.plannerConfig = rawPlanner;
 
-      const rawCheckpoint = {};
-      if (rawCfg.checkpointConfig && typeof rawCfg.checkpointConfig === 'object') {
-        const cpKeys = Object.keys(rawCfg.checkpointConfig);
-        for (let i = 0; i < cpKeys.length; i++) {
-          const k = cpKeys[i];
-          if (k !== '$typeName') rawCheckpoint[k] = rawCfg.checkpointConfig[k];
-        }
-      }
-      rawCheckpoint.maxTokenLimit = getConfiguredContextWindowLimit();
-      rawCfg.checkpointConfig = rawCheckpoint;
-
       return rawCfg;
     }
 
     /**
-     * Wraps `agentService` (`kB.Provider`) methods so `enable-compact-slash-command: true` and
-     * `checkpointConfig.maxTokenLimit` are always present on `CascadeConfig` for
-     * `sendUserCascadeMessage`, `getSlashCommands`, and `sendAllQueuedMessages`.
+     * Wraps `agentService` (`kB.Provider`) methods so `enable-compact-slash-command: true` is
+     * always present on `CascadeConfig` for `sendUserCascadeMessage`, `getSlashCommands`,
+     * and `sendAllQueuedMessages` while preserving the default context window configuration.
      */
     function ensureAgentServiceCompactWrapped(agentService) {
       if (!agentService || typeof agentService !== 'object') return;
@@ -3047,7 +3380,6 @@
             agentService = props.value;
           }
           if (
-            !cachedOptimisticTrajectory &&
             props.value &&
             typeof props.value === 'object' &&
             typeof props.value.appendOptimisticUserMessage === 'function'
@@ -3055,7 +3387,6 @@
             cachedOptimisticTrajectory = props.value;
           }
           if (
-            !cachedTrajectoriesContext &&
             props.value &&
             typeof props.value === 'object' &&
             typeof props.value.getAgentStates === 'function' &&
@@ -3064,12 +3395,8 @@
           ) {
             cachedTrajectoriesContext = props.value;
           }
-          // In Antigravity 2.30.0 (`f_0000ca`), `cP()` checks `!!Lz()?.contextUsageIndicator`
-          // (`w2a` `buildBindings` context) before showing `contextUsageIndicatorEnabled` in
-          // `Settings -> Appearance -> Chat Layout`. Setting `{ enabled: true }` (without `.Indicator`)
-          // reveals the Settings switch while letting `syncCustomContextUsageIndicators()` render the
-          // indicator and popover in `.agy-composer-footer`.
           if (
+            isContextUsageIndicatorEnabled() &&
             props.value &&
             typeof props.value === 'object' &&
             typeof props.value.getAppVariant === 'function' &&
@@ -3087,7 +3414,7 @@
         ensureAgentServiceCompactWrapped(agentService);
       }
       if (cachedTrajectoriesContext) {
-        syncContextWindowLimitToActiveConversations(cachedTrajectoriesContext);
+        observeTrajectoryStateUpdates(cachedTrajectoriesContext);
       }
 
       // 1. Wrap `agentService.getAgentInputCompletion` on `kB.Provider` FIRST so any subsequent
@@ -3363,7 +3690,7 @@
           cascadeId: conversationId,
           items: compactItems,
           media: [],
-          cascadeConfig: buildCascadeConfigWithCompactExperiment(baseCfg),
+          ...(baseCfg ? { cascadeConfig: baseCfg } : {}),
           ...(customAgentSpec ? { customAgentSpec } : {})
         });
       } catch (err) {
@@ -3399,17 +3726,21 @@
     }
 
     function isContextUsageIndicatorEnabled() {
+      let flagEnabled = false;
       try {
         if (window.localStorage) {
           const raw = window.localStorage.getItem('jetski.developer.customFlagOverrides');
           if (raw) {
             const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object' && parsed['enable-context-usage-indicator'] === false) {
-              return false;
+            if (parsed && typeof parsed === 'object' && parsed['enable-context-usage-indicator'] === true) {
+              flagEnabled = true;
             }
           }
         }
       } catch {}
+      if (!flagEnabled) {
+        return false;
+      }
       try {
         if (!cachedServices) ensureCoreContexts();
         const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
@@ -3454,7 +3785,6 @@
             ensureAgentServiceCompactWrapped(props.value);
           }
           if (
-            !cachedOptimisticTrajectory &&
             props.value &&
             typeof props.value === 'object' &&
             typeof props.value.appendOptimisticUserMessage === 'function'
@@ -3462,7 +3792,6 @@
             cachedOptimisticTrajectory = props.value;
           }
           if (
-            !cachedTrajectoriesContext &&
             props.value &&
             typeof props.value === 'object' &&
             typeof props.value.getAgentStates === 'function' &&
@@ -3506,14 +3835,22 @@
         state = provider.getState();
       } catch {}
       const usage = state && state.contextWindowUsage;
-      if (!usage || !(usage.estimatedTokensUsed > 0)) {
+      const maxTokens = (usage && Number(usage.maxContextTokens)) || 256000;
+      if (maxTokens <= 0) {
         return null;
       }
 
-      const usedTokens = Number(usage.estimatedTokensUsed) || 0;
-      const maxTokens = getConfiguredContextWindowLimit() || Number(usage.maxContextTokens) || 256000;
-      if (usedTokens <= 0 || maxTokens <= 0) {
-        return null;
+      const usedTokens = Math.max(0, Number(usage && usage.estimatedTokensUsed) || 0);
+      if (usedTokens === 0) {
+        return {
+          usedTokens: 0,
+          maxTokens,
+          usedFraction: 0,
+          instructionTokens: 0,
+          conversationTokens: 0,
+          freeTokens: maxTokens,
+          compactedSinceLastCall: false
+        };
       }
 
       const tokenGroups = Array.isArray(usage.tokenGroups) ? usage.tokenGroups : [];
@@ -3601,8 +3938,14 @@
         closeCustomContextUsagePopover();
         return;
       }
-      const bottomPx = Math.max(8, Math.round(window.innerHeight - rect.top + 8));
-      const rightPx = Math.max(8, Math.round(window.innerWidth - rect.right));
+      const bottomPx = Math.max(
+        8,
+        Math.min(Math.max(8, window.innerHeight - 280), Math.round(window.innerHeight - rect.top + 8))
+      );
+      const rightPx = Math.max(
+        8,
+        Math.min(Math.max(8, window.innerWidth - 328), Math.round(window.innerWidth - rect.right))
+      );
       activeCustomContextPopover.style.bottom = bottomPx + 'px';
       activeCustomContextPopover.style.right = rightPx + 'px';
     }
@@ -3675,6 +4018,17 @@
 
     function openCustomContextUsagePopover(triggerBtn, footerEl) {
       closeCustomContextUsagePopover();
+      // Fallback for menus that ignore outside presses inside the composer footer. Any other
+      // footer trigger still marked aria-expanded="true" (model selector, mode picker) owns an
+      // open native menu, so toggling its trigger closes that menu before this popover mounts.
+      try {
+        const openTriggers = (footerEl || document).querySelectorAll('[aria-expanded="true"]');
+        for (let i = 0; i < openTriggers.length; i++) {
+          const t = openTriggers[i];
+          if (t === triggerBtn || t.hasAttribute(CUSTOM_CONTEXT_INDICATOR_ATTR)) continue;
+          if (typeof t.click === 'function') t.click();
+        }
+      } catch {}
       const footerInfo = getFooterConversationInfo(footerEl);
       const conversationId = footerInfo.conversationId || triggerBtn.getAttribute('data-conversation-id');
       const summary = computeContextWindowSummaryForConvo(conversationId);
@@ -3799,8 +4153,11 @@
             '<span data-agy-cw-label="true">0%</span>';
 
           btn.addEventListener('click', (e) => {
+            // Do NOT call stopPropagation here. Native Base UI / Floating UI menus such as the
+            // model selector dismiss themselves through a document-level outside-press listener.
+            // Swallowing the click left the model menu open underneath this popover, so both
+            // overlays stacked on top of each other.
             e.preventDefault();
-            e.stopPropagation();
             if (activeCustomContextPopover && activeCustomContextTriggerBtn === btn) {
               closeCustomContextUsagePopover();
             } else {
@@ -3986,7 +4343,7 @@
         }
 
         if (cachedTrajectoriesContext) {
-          syncContextWindowLimitToActiveConversations(cachedTrajectoriesContext);
+          observeTrajectoryStateUpdates(cachedTrajectoriesContext);
         }
 
         // Also check Redux `trajectorySummaries` run status for `conversationId`
@@ -4037,54 +4394,17 @@
         );
 
         let container = panel.querySelector('[data-testid="' + COMPACT_CONTAINER_TEST_ID + '"]');
-        let selectorGroup = container
-          ? container.querySelector('[data-testid="' + CONTEXT_LIMIT_SELECTOR_TEST_ID + '"]')
-          : null;
         let btn = container
           ? container.querySelector('[data-testid="' + COMPACT_BUTTON_TEST_ID + '"]')
           : null;
 
-        if (!container || !selectorGroup || !btn) {
+        if (!container || !btn) {
           if (container) {
             container.remove();
           }
           container = document.createElement('div');
           container.setAttribute('data-testid', COMPACT_CONTAINER_TEST_ID);
           container.className = 'pt-2 mt-0.5 border-t border-border/60 flex flex-col gap-2';
-
-          const limitRow = document.createElement('div');
-          limitRow.className = 'flex items-center justify-between gap-2';
-
-          const limitLabel = document.createElement('span');
-          limitLabel.className = 'text-muted-foreground font-medium';
-          limitLabel.textContent = 'Compaction threshold';
-
-          selectorGroup = document.createElement('div');
-          selectorGroup.setAttribute('data-testid', CONTEXT_LIMIT_SELECTOR_TEST_ID);
-          selectorGroup.setAttribute('role', 'group');
-          selectorGroup.setAttribute('aria-label', 'Context window compaction threshold');
-          selectorGroup.className = 'agy-cw-pill-group';
-
-          for (let tIdx = 0; tIdx < CONTEXT_LIMIT_TIERS.length; tIdx++) {
-            const tier = CONTEXT_LIMIT_TIERS[tIdx];
-            const optBtn = document.createElement('button');
-            optBtn.type = 'button';
-            optBtn.setAttribute('data-testid', CONTEXT_LIMIT_OPTION_TEST_ID);
-            optBtn.setAttribute('data-limit', String(tier.limit));
-            optBtn.className = 'agy-cw-pill-btn tabular-nums';
-            optBtn.textContent = tier.label;
-            optBtn.title = tier.title;
-            optBtn.setAttribute('aria-label', tier.title);
-            optBtn.addEventListener('click', (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setConfiguredContextWindowLimit(tier.limit);
-            });
-            selectorGroup.appendChild(optBtn);
-          }
-
-          limitRow.appendChild(limitLabel);
-          limitRow.appendChild(selectorGroup);
 
           btn = document.createElement('button');
           btn.type = 'button';
@@ -4100,21 +4420,15 @@
             void triggerConversationCompaction(cid, btn._agyPanelContext);
           });
 
-          container.appendChild(limitRow);
           container.appendChild(btn);
           panel.appendChild(container);
         }
 
-        const activeLimit = getConfiguredContextWindowLimit();
-        const optionBtns = selectorGroup.querySelectorAll('[data-testid="' + CONTEXT_LIMIT_OPTION_TEST_ID + '"]');
-        for (let bIdx = 0; bIdx < optionBtns.length; bIdx++) {
-          const optBtn = optionBtns[bIdx];
-          const isSelected = Number(optBtn.getAttribute('data-limit')) === activeLimit;
-          const activeStr = isSelected ? 'true' : 'false';
-          if (optBtn.getAttribute('data-active') !== activeStr) {
-            optBtn.setAttribute('data-active', activeStr);
-            optBtn.setAttribute('aria-pressed', activeStr);
-          }
+        if (conversationId) {
+          panel._agyConversationId = conversationId;
+          panel.setAttribute('data-conversation-id', conversationId);
+          container.setAttribute('data-conversation-id', conversationId);
+          btn.setAttribute('data-conversation-id', conversationId);
         }
 
         btn._agyPanelContext = {
@@ -4123,10 +4437,6 @@
           cascadeConfig,
           customAgentSpec
         };
-
-        if (conversationId) {
-          btn.setAttribute('data-conversation-id', conversationId);
-        }
 
         const prevState = btn.getAttribute('data-compact-state');
         if (prevState !== btnState) {
@@ -4159,7 +4469,8 @@
       mountUsageLimitPill();
       syncVoiceAgentSwitchButtons();
       syncFinishedConversationsToTop();
-      ensureContextIndicatorPrefEnabled();
+      cleanLegacyContextLimitStorage();
+      ensureBottomTerminalPlacementDefault();
       enableNativeInlineAutocomplete();
       syncCustomContextUsageIndicators();
       customizeContextUsagePanel();
@@ -4185,9 +4496,7 @@
     if (document.body) {
       obs.observe(document.body, {
         childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['disabled']
+        subtree: true
       });
       if (document.documentElement) {
         const rootAttrObs = new MutationObserver(() => {
@@ -4205,9 +4514,32 @@
           updateCustomContextPopoverPosition();
         });
       });
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          const forceExpired =
+            hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
+          if (forceExpired) {
+            lastExpiredQuotaRefreshTs = Date.now();
+            fetchQuotaGroups(true);
+          } else if (Date.now() - lastQuotaFetchTs > 55000) {
+            fetchQuotaGroups(false);
+          }
+          updateUsageLimitPillUI();
+        }
+      });
       runMainWorldPass();
       setTimeout(() => fetchQuotaGroups(false), 1200);
-      setInterval(() => fetchQuotaGroups(false), 60000);
+      setInterval(() => {
+        if (document.visibilityState !== 'hidden') {
+          const forceExpired =
+            hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
+          if (forceExpired) {
+            lastExpiredQuotaRefreshTs = Date.now();
+          }
+          fetchQuotaGroups(forceExpired);
+          updateUsageLimitPillUI();
+        }
+      }, 60000);
     }
   }
 
@@ -4289,6 +4621,10 @@
       html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]) {
         padding-right: max(8px, calc(var(--right-cluster-width, 146px) - 4px - var(--aux-pane-width, 0px) - var(--card-gap-right, 0px))) !important;
       }
+      [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]) {
+        opacity: 1 !important;
+        pointer-events: auto !important;
+      }
       html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] {
         padding-right: calc(var(--right-cluster-width, 218px) + 4px) !important;
       }
@@ -4307,8 +4643,13 @@
       html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"],
       html[${ATTR_COLLAPSED}="true"] [data-testid="sidebar-sash"],
       html[${ATTR_COLLAPSED}="true"] [data-testid="side-panel-sash"],
+      html[${ATTR_COLLAPSED}="true"] [role="navigation"][aria-label="Sidebar"] > div:first-child button,
+      html[${ATTR_COLLAPSED}="true"] [role="navigation"][aria-label="Sidebar"] > div:first-child [role="button"],
+      html[${ATTR_COLLAPSED}="true"] [data-testid="plugin-view-title-bar"] button,
+      html[${ATTR_COLLAPSED}="true"] [data-testid="plugin-view-title-bar"] [role="button"],
       html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] button,
       html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] [role="button"],
+      html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] [role="tab"],
       html[${ATTR_COLLAPSED}="true"] .agy-sheet [class*="@container/titlebar"] button,
       html[${ATTR_COLLAPSED}="true"] .agy-sheet [class*="@container/titlebar"] a,
       html[${ATTR_COLLAPSED}="true"] .agy-sheet [class*="@container/titlebar"] input,
@@ -4346,6 +4687,22 @@
         border-color: rgba(34, 197, 94, 0.55) !important;
       }
 
+      /* Third-party fallback: Gemini quota is used up, so the pill shows Claude/GPT limits.
+         A violet border and tag make the switch obvious at a glance. */
+      button[data-testid="header-usage-limit-pill"][data-provider="third-party"] {
+        border-color: rgba(167, 139, 250, 0.6) !important;
+      }
+      button[data-testid="header-usage-limit-pill"] .agy-usage-provider-tag {
+        font-size: 10.5px;
+        font-weight: 600;
+        line-height: 1;
+        padding: 2px 5px;
+        border-radius: 4px;
+        color: #a78bfa;
+        background: rgba(139, 92, 246, 0.18);
+        letter-spacing: 0.01em;
+      }
+
       /* Hide redundant Usage section inside the Context Window popover */
       [data-testid="context-usage-panel"] + div.border-t {
         display: none !important;
@@ -4357,39 +4714,6 @@
       }
       .agy-compact-spinner {
         animation: agy-compact-spin 0.75s linear infinite;
-      }
-
-      /* Context window 256K / 500K / 1M segmented selector pill */
-      .agy-cw-pill-group {
-        display: inline-flex;
-        align-items: center;
-        gap: 2px;
-        padding: 2px;
-        border-radius: 6px;
-        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
-        background-color: var(--muted, rgba(255, 255, 255, 0.05));
-      }
-      .agy-cw-pill-btn {
-        border: none;
-        background: transparent;
-        color: var(--muted-foreground, #a1a1aa);
-        font-size: 11px;
-        line-height: 14px;
-        font-weight: 500;
-        padding: 2px 7px;
-        border-radius: 4px;
-        cursor: pointer;
-        user-select: none;
-        outline: none;
-        transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
-      }
-      .agy-cw-pill-btn:hover {
-        color: var(--foreground, #f4f4f5);
-      }
-      .agy-cw-pill-btn[data-active="true"] {
-        background-color: var(--secondary, rgba(255, 255, 255, 0.14));
-        color: var(--foreground, #f4f4f5);
-        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
       }
 
       /* Native-matched floating tooltip */
@@ -4427,7 +4751,8 @@
       #agy-usage-limit-popover {
         position: fixed;
         z-index: 99998;
-        width: 300px;
+        width: 364px;
+        max-width: calc(100vw - 16px);
         opacity: 0;
         pointer-events: none;
         transform: translateY(-4px);
@@ -4528,6 +4853,41 @@
         font-size: 11px;
         color: var(--muted-foreground, #a1a1aa);
       }
+
+      /* 5. Native-flush Onyx sidebar unread & pending-approval indicators (preserves --row-bg hover fade) */
+      .agy-sidebar-row[data-selected="false"]:has([data-testid="status-unread-dot"], [data-testid="attention-dot"]) .text-secondary-foreground {
+        color: var(--foreground) !important;
+      }
+      .agy-sidebar-row[data-selected="false"]:has([data-testid="status-unread-dot"], [data-testid="attention-dot"]) .text-secondary-foreground > span.truncate {
+        font-weight: 500;
+      }
+      [role="navigation"][aria-label="Sidebar"] [data-testid="status-unread-dot"] > div:first-child:not(:only-child) {
+        opacity: 0.16 !important;
+      }
+      [role="navigation"][aria-label="Sidebar"] [data-testid="status-unread-dot"] > div:last-child {
+        width: 6.5px !important;
+        height: 6.5px !important;
+        box-shadow: 0 0 6px color-mix(in srgb, var(--primary) 45%, transparent);
+      }
+      .agy-sidebar-row [data-testid="attention-dot"],
+      .agy-sidebar-row [data-testid="attention-dot"] > span {
+        background-color: var(--warning, #e8975f) !important;
+      }
+      .agy-sidebar-row span:has(> [data-testid="attention-dot"]) > span:first-child {
+        color: var(--warning, #e8975f) !important;
+      }
+      .agy-sidebar-row span:has(> [data-testid="attention-dot"]) > span:first-child .opacity-70 {
+        opacity: 0.95 !important;
+      }
+
+      /* 6. Soft borderless inline code pills (scoped strictly outside <pre> and adaptive across dark/light themes) */
+      .agy-sheet :is(.prose, [class*="markdown"], [data-testid*="message"]) code:not(pre code) {
+        border: none !important;
+        border-radius: 5px !important;
+        padding: 1.5px 6px !important;
+        background-color: color-mix(in srgb, currentColor 8.5%, transparent) !important;
+        font-weight: 450 !important;
+      }
     `;
     doc.head.appendChild(styleEl);
   }
@@ -4622,7 +4982,7 @@
    */
   function showTooltip(buttonEl, kind) {
     const doc = g.document;
-    if (!doc || !doc.body) return;
+    if (!doc || !doc.body || !buttonEl || !buttonEl.isConnected) return;
 
     let tooltip = doc.getElementById(TOOLTIP_ELEMENT_ID);
     if (!tooltip) {
@@ -4640,8 +5000,11 @@
     }
 
     const rect = buttonEl.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) return;
+    const tipWidth = tooltip.offsetWidth || 120;
     const topPx = Math.round(rect.bottom + 6);
-    const leftPx = Math.max(8, Math.round(rect.left + rect.width / 2 - 55));
+    const maxLeft = Math.max(8, Math.round((g.innerWidth || 1280) - tipWidth - 8));
+    const leftPx = Math.max(8, Math.min(maxLeft, Math.round(rect.left + rect.width / 2 - tipWidth / 2)));
     tooltip.style.top = `${topPx}px`;
     tooltip.style.left = `${leftPx}px`;
     tooltip.setAttribute('data-visible', 'true');
@@ -5029,10 +5392,6 @@
     }
 
     if (ipcRenderer) {
-      const channel = delta === null ? 'window:reset-zoom' : delta > 0 ? 'window:zoom-in' : 'window:zoom-out';
-      try {
-        void ipcRenderer.invoke(channel).catch(() => undefined);
-      } catch {}
       try {
         void ipcRenderer.invoke('storage:update-items', { zoomLevel: String(nextLevel) }).catch(() => undefined);
       } catch {}
@@ -5085,10 +5444,20 @@
     g.addEventListener(
       'keydown',
       (e) => {
+        const activeEl = g.document && g.document.activeElement;
+        const inXterm = Boolean(
+          activeEl &&
+            typeof activeEl.closest === 'function' &&
+            activeEl.closest('.xterm, .xterm-helper-textarea')
+        );
+
         if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          e.preventDefault();
-          e.stopPropagation();
-          triggerReloadWindow(e.shiftKey);
+          if (!inXterm || e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerReloadWindow(e.shiftKey);
+            return;
+          }
           return;
         }
 
@@ -5107,11 +5476,6 @@
 
         // Ctrl+R / Ctrl+Shift+R: reload window (unless typing inside an active xterm terminal)
         if (e.key && e.key.toLowerCase() === 'r') {
-          const activeEl = g.document && g.document.activeElement;
-          const inXterm =
-            activeEl &&
-            typeof activeEl.closest === 'function' &&
-            activeEl.closest('.xterm, .xterm-helper-textarea');
           if (!inXterm || e.shiftKey) {
             e.preventDefault();
             e.stopPropagation();
@@ -5165,10 +5529,16 @@
         if (!target || !target.textContent) return;
         const txt = target.textContent.trim();
         if (txt.startsWith('Reset Zoom')) {
+          e.preventDefault();
+          e.stopPropagation();
           triggerResetZoom();
         } else if (txt.startsWith('Zoom In')) {
+          e.preventDefault();
+          e.stopPropagation();
           triggerZoomIn();
         } else if (txt.startsWith('Zoom Out')) {
+          e.preventDefault();
+          e.stopPropagation();
           triggerZoomOut();
         }
       },
@@ -5188,6 +5558,27 @@
       const ls = g.localStorage || (g.window && g.window.localStorage);
       if (ls) {
         const storageKey = 'jetski.developer.customFlagOverrides';
+        const migrationKey = 'agy.contextIndicatorDisabled.v1';
+        ls.removeItem('agy.contextWindowLimit.v1');
+        ls.removeItem('agy.contextWindowLimitByConvo.v1');
+
+        let diskItems = null;
+        if (ipcRenderer && typeof ipcRenderer.sendSync === 'function') {
+          try {
+            const synced = ipcRenderer.sendSync('storage:get-items-sync');
+            if (synced && typeof synced === 'object') {
+              diskItems = synced;
+            }
+          } catch {}
+        }
+
+        const alreadyMigrated =
+          (diskItems && diskItems[migrationKey] === 'true') ||
+          ls.getItem(migrationKey) === 'true';
+        if (alreadyMigrated) {
+          ls.setItem(migrationKey, 'true');
+        }
+
         const raw = ls.getItem(storageKey);
         let current = {};
         if (raw) {
@@ -5207,28 +5598,71 @@
           current['enable-voice-remote-control'] = false;
           changed = true;
         }
+        if (!alreadyMigrated) {
+          ls.setItem(migrationKey, 'true');
+          if (current['enable-context-usage-indicator'] !== false) {
+            current['enable-context-usage-indicator'] = false;
+            changed = true;
+          }
+        }
         for (const [k, v] of [
           ['enable-developer-mode', true],
-          ['enable-context-usage-indicator', true],
+          ['enable-context-usage-indicator', false],
           ['enable-compact-slash-command', true],
           ['enable-resource-manager', true],
           ['enable-conversation-navigator', true],
           ['enable-conversation-navigator-chapter-titles', true],
           ['enable-input-autocomplete', true],
-          ['markdown-table-v2', true]
+          ['markdown-table-v2', true],
+          ['enable-aux-pane-redesign', true],
+          ['enable-jetbox-terminal-v2', true],
+          ['enable-bottom-terminal-panel', true],
+          ['enable-conversation-forking', true],
+          ['enable-fork-at-historical-step', true],
+          ['enable-fork-in-new-worktree', true],
+          ['enable-side-question-rework', true]
         ]) {
           if (typeof current[k] !== 'boolean') {
             current[k] = v;
             changed = true;
           }
         }
+        const serializedFlags = JSON.stringify(current);
         if (changed) {
-          ls.setItem(storageKey, JSON.stringify(current));
+          ls.setItem(storageKey, serializedFlags);
           try {
-            if (g.window && typeof g.window.dispatchEvent === 'function' && typeof g.Event === 'function') {
-              g.window.dispatchEvent(new g.Event('agy-flag-overrides-write'));
+            const targetEvtHost =
+              (g.window && typeof g.window.dispatchEvent === 'function' && g.window) ||
+              (typeof g.dispatchEvent === 'function' && g);
+            if (targetEvtHost && typeof g.Event === 'function') {
+              targetEvtHost.dispatchEvent(new g.Event('agy-flag-overrides-write'));
             }
           } catch {}
+        }
+        if (ipcRenderer && typeof ipcRenderer.invoke === 'function') {
+          const diskUpdates = {};
+          let hasDiskUpdates = false;
+          if (changed) {
+            diskUpdates[storageKey] = serializedFlags;
+            diskUpdates['jetski.developer.customFlagOverrides.migrated'] = 'true';
+            hasDiskUpdates = true;
+          }
+          if (!diskItems || diskItems[migrationKey] !== 'true') {
+            diskUpdates[migrationKey] = 'true';
+            diskUpdates.contextUsageIndicatorEnabled = 'false';
+            hasDiskUpdates = true;
+          }
+          if (!diskItems || 'agy.contextWindowLimit.v1' in diskItems) {
+            diskUpdates['agy.contextWindowLimit.v1'] = null;
+            hasDiskUpdates = true;
+          }
+          if (!diskItems || 'agy.contextWindowLimitByConvo.v1' in diskItems) {
+            diskUpdates['agy.contextWindowLimitByConvo.v1'] = null;
+            hasDiskUpdates = true;
+          }
+          if (hasDiskUpdates) {
+            void Promise.resolve(ipcRenderer.invoke('storage:update-items', diskUpdates)).catch(() => undefined);
+          }
         }
       }
     } catch {}
