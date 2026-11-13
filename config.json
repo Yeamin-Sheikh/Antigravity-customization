@@ -1,11 +1,31 @@
 {
   "modName": "antigravity-sidebar-toggle",
-  "version": "1.9.11",
+  "version": "1.10.2",
   "collapsedByDefault": true,
   "shortcutKey": "m",
   "storageKey": "agy.sidebarNavCollapsed.v1",
   "preferencesFileName": "sidebar-toggle-config.json",
   "changelogUrl": "https://antigravity.google/docs/changelog",
   "marker": "/* === AGY_SIDEBAR_NAV_TOGGLE_MOD === */",
-  "description": "Unifies the sidebar navigation collapse toggle and the 35px top menu bar toggle into a single flush MenuIcon button (Ctrl+Alt+M), moves Settings to the top header bar, fixes View -> Reset Zoom (Ctrl+0) and Reload (Ctrl+R), adds Changelog to the Antigravity menu, adds View in File Explorer to conversation 3-dot menus for local project threads, displays an always-on Usage Limit pill with middle-click / Alt+Click force-refresh, keeps newly finished and cloud conversations at the top of the Idle list, adds a one-click Voice Agent switch button in the composer bar, unlocks the horizontal bottom terminal drawer (Ctrl+J) and conversation forking (/btw), pins the auto-updater to Cohort #1 with post-update auto-repatching, and enables curated feature flags while keeping the context usage indicator disabled by default and preserving Antigravity's native default context window."
+  "features": {
+    "usageLimitPill": true,
+    "voiceLiveButton": true,
+    "changelogMenuItem": true,
+    "sidebarNavCollapse": false,
+    "headerSettings": false,
+    "viewInFileExplorer": false,
+    "keepFinishedAtTop": false,
+    "viewMenuEnhancements": false,
+    "zoomAndReloadShortcuts": false,
+    "compactSlashCommand": false,
+    "inlineAutocomplete": false,
+    "contextUsageIndicator": false,
+    "bottomTerminalDrawer": false,
+    "curatedFeatureFlags": false,
+    "onyxSidebarPolish": false,
+    "inlineCodePills": false,
+    "runningEmptyIcon": false,
+    "dayOneUpdaterCohort": false
+  },
+  "description": "Modular Electron ASAR UI patch for Google Antigravity Desktop. Currently configured with the top-bar Usage Limit pill (left-click and hover force-refresh, plus Claude/GPT fallback when Gemini hits 0%), the bottom composer Antigravity Live / Voice Agent button, and the Changelog item in the top-left Antigravity menu enabled; all other sidebar, menu, shortcut, and feature-flag tweaks are toggled off via features in config.json."
 }

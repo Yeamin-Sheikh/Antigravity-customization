@@ -50,6 +50,33 @@
   }
 
   const runtimeCfg = g.__AGY_SIDEBAR_MOD_CONFIG__ || {};
+  const DEFAULT_FEATURES = {
+    usageLimitPill: true,
+    voiceLiveButton: true,
+    changelogMenuItem: true,
+    sidebarNavCollapse: true,
+    headerSettings: true,
+    viewInFileExplorer: true,
+    keepFinishedAtTop: true,
+    viewMenuEnhancements: true,
+    zoomAndReloadShortcuts: true,
+    compactSlashCommand: true,
+    inlineAutocomplete: true,
+    contextUsageIndicator: true,
+    bottomTerminalDrawer: true,
+    curatedFeatureFlags: true,
+    onyxSidebarPolish: true,
+    inlineCodePills: true,
+    runningEmptyIcon: true,
+    dayOneUpdaterCohort: true
+  };
+  const FEATURES = Object.assign(
+    {},
+    DEFAULT_FEATURES,
+    runtimeCfg.features && typeof runtimeCfg.features === 'object' ? runtimeCfg.features : {}
+  );
+  const isFeatureEnabled = (name) => Boolean(FEATURES[name]);
+
   const STORAGE_KEY = runtimeCfg.storageKey || 'agy.sidebarNavCollapsed.v1';
   const SHORTCUT_KEY = String(runtimeCfg.shortcutKey || 'm').toLowerCase();
   const CHANGELOG_URL = runtimeCfg.changelogUrl || 'https://antigravity.google/docs/changelog';
@@ -84,7 +111,7 @@
   const ipcRenderer = electronModule ? electronModule.ipcRenderer : null;
   const webFrame = electronModule ? electronModule.webFrame : null;
 
-  let isCollapsed = readInitialLocalStorageState();
+  let isCollapsed = isFeatureEnabled('sidebarNavCollapse') ? readInitialLocalStorageState() : false;
   let hasUserToggled = false;
   let tooltipTimer = null;
   let mainWorldInjected = false;
@@ -315,11 +342,14 @@
    *    so we can render and update the always-on Usage Limit pill on the left side of the top-right
    *    3-dot and `Open IDE` toolbar (`[data-testid="pane-titlebar-toolbar"]`).
    */
-  function initMainWorldBridge() {
+  function initMainWorldBridge(injectedFeatures) {
     if (window.__AGY_MAIN_WORLD_BRIDGE_ACTIVE__) {
       return;
     }
     window.__AGY_MAIN_WORLD_BRIDGE_ACTIVE__ = true;
+
+    const FEATURES = injectedFeatures && typeof injectedFeatures === 'object' ? injectedFeatures : {};
+    const hasFeature = (name) => Boolean(FEATURES[name]);
 
     const OPEN_FOLDER_TEST_ID = 'conversation-open-folder-menu-item';
     const USAGE_PILL_TEST_ID = 'header-usage-limit-pill';
@@ -342,6 +372,7 @@
     let quotaFetchInFlight = null;
     let lastQuotaFetchTs = 0;
     let lastExpiredQuotaRefreshTs = 0;
+    let lastHoverRefreshTs = 0;
     let popoverPinnedOpen = false;
     let popoverHoverTimer = null;
 
@@ -629,19 +660,21 @@
     /**
      * Tracks the `cascadeId` of whichever conversation 3-dot kebab button was most recently clicked.
      */
-    document.addEventListener(
-      'pointerdown',
-      (e) => {
-        const kebab = e.target && e.target.closest ? e.target.closest('[data-testid="conversation-kebab"]') : null;
-        if (kebab) {
-          const info = inspectFiberAncestors(kebab);
-          if (info.cascadeId) {
-            lastClickedKebabCascadeId = info.cascadeId;
+    if (hasFeature('viewInFileExplorer')) {
+      document.addEventListener(
+        'pointerdown',
+        (e) => {
+          const kebab = e.target && e.target.closest ? e.target.closest('[data-testid="conversation-kebab"]') : null;
+          if (kebab) {
+            const info = inspectFiberAncestors(kebab);
+            if (info.cascadeId) {
+              lastClickedKebabCascadeId = info.cascadeId;
+            }
           }
-        }
-      },
-      true
-    );
+        },
+        true
+      );
+    }
 
     /**
      * Injects `View in File Explorer` into any open 3-dot conversation menu if that thread
@@ -1313,6 +1346,21 @@
     }
 
     /**
+     * Formats a quota `remainingFraction` (0..1) as a percentage string with up to two
+     * decimal places (e.g. `0.9753 -> "97.53"`), clamping 32-bit float noise cleanly and
+     * omitting `.00` on exact whole numbers (`100`, `0`, or integer steps).
+     */
+    function formatQuotaPct(fraction) {
+      if (typeof fraction !== 'number' || !isFinite(fraction)) return '0';
+      const clamped = Math.max(0, Math.min(1, fraction));
+      const basisPoints = Math.round(clamped * 10000);
+      if (basisPoints <= 0) return '0';
+      if (basisPoints >= 10000) return '100';
+      if (basisPoints % 100 === 0) return String(basisPoints / 100);
+      return (basisPoints / 100).toFixed(2);
+    }
+
+    /**
      * Builds the `14x14` SVG circular progress ring matching Antigravity's `Pub` component.
      */
     function buildQuotaRingSvg(fraction, sizePx) {
@@ -1378,14 +1426,14 @@
       let html =
         '<div class="agy-up-header">' +
         '<span class="agy-up-title">Usage Limits</span>' +
-        '<button type="button" class="agy-up-refresh" data-action="refresh-quota" title="Refresh usage limits (or middle-click / Alt+click pill)">Refresh</button>' +
+        '<button type="button" class="agy-up-refresh" data-action="refresh-quota" title="Refresh usage limits (left-click or hover pill)">Refresh</button>' +
         '</div>';
 
       if (summary.rows.length > 0) {
         html += '<div class="agy-up-list">';
         for (let i = 0; i < summary.rows.length; i++) {
           const row = summary.rows[i];
-          const pctText = typeof row.fraction === 'number' ? Math.round(row.fraction * 100) + '% left' : 'Active';
+          const pctText = typeof row.fraction === 'number' ? formatQuotaPct(row.fraction) + '% left' : 'Active';
           html +=
             '<div class="agy-up-row">' +
             '<div class="agy-up-row-top">' +
@@ -1406,7 +1454,7 @@
           typeof summary.primaryFraction === 'number' ? summary.primaryFraction : summary.weeklyFraction;
         const singleReset =
           typeof summary.primaryFraction === 'number' ? summary.primaryResetDate : summary.weeklyResetDate;
-        const pct = Math.round(singleFrac * 100);
+        const pct = formatQuotaPct(singleFrac);
         const sub = formatResetCountdown(singleReset, true);
         html +=
           '<div class="agy-up-list">' +
@@ -1514,7 +1562,7 @@
           : null;
       const showWeeklySlot = hasPrimary && hasWeekly;
 
-      const pct = Math.round(leftFrac * 100);
+      const pct = formatQuotaPct(leftFrac);
       const resetShort = formatResetCountdown(leftResetDate, false);
       const primaryText = resetShort
         ? pct + '% \u00b7 ' + resetShort
@@ -1523,7 +1571,7 @@
           : pct + '% left';
 
       const weeklyFrac = showWeeklySlot ? summary.weeklyFraction : 1;
-      const weeklyPct = Math.round(weeklyFrac * 100);
+      const weeklyPct = formatQuotaPct(weeklyFrac);
       const weeklyResetShort = formatResetCountdown(summary.weeklyResetDate, false);
       const weeklyText = showWeeklySlot
         ? weeklyResetShort
@@ -1620,7 +1668,7 @@
 
     /**
      * Creates a `button[data-testid="header-usage-limit-pill"]` styled flush with `Open IDE` (`h-7`).
-     * Supports middle-click or `Alt+Click` to force-refresh quota directly without pinning the popover.
+     * Refreshes live quota on hover (1s cooldown) and immediately on left-click (plus middle-click / Alt+Click).
      */
     function createUsageLimitPill() {
       const btn = document.createElement('button');
@@ -1635,13 +1683,12 @@
           clearTimeout(popoverHoverTimer);
           popoverHoverTimer = null;
         }
-        const forceExpired =
-          hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
-        if (forceExpired) {
-          lastExpiredQuotaRefreshTs = Date.now();
-        }
-        fetchQuotaGroups(forceExpired);
         renderUsagePopover(btn);
+        const now = Date.now();
+        if (!btn.hasAttribute('data-refreshing') && now - lastHoverRefreshTs > 1000) {
+          lastHoverRefreshTs = now;
+          triggerPillQuotaRefresh(btn);
+        }
       });
       btn.addEventListener('mouseleave', () => {
         if (!popoverPinnedOpen) {
@@ -1665,19 +1712,9 @@
       btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (e.altKey) {
-          e.stopImmediatePropagation();
-          triggerPillQuotaRefresh(btn);
-          return;
-        }
-        popoverPinnedOpen = !popoverPinnedOpen;
-        if (popoverPinnedOpen) {
-          fetchQuotaGroups(true);
-          renderUsagePopover(btn);
-        } else {
-          const popover = document.getElementById(USAGE_POPOVER_ID);
-          if (popover) popover.setAttribute('data-visible', 'false');
-        }
+        e.stopImmediatePropagation();
+        lastHoverRefreshTs = Date.now();
+        triggerPillQuotaRefresh(btn);
       });
 
       return btn;
@@ -1693,8 +1730,12 @@
      *   (never duplicating across multiple split panes), or falls back to the top-right floating cluster.
      */
     function mountUsageLimitPill() {
-      const isTopBarCollapsed = document.documentElement.getAttribute('data-agy-nav-collapsed') === 'true';
-      const menuBar = !isTopBarCollapsed ? document.querySelector('[data-testid="title-menu-bar"]') : null;
+      const isTopBarCollapsed =
+        hasFeature('sidebarNavCollapse') &&
+        document.documentElement.getAttribute('data-agy-nav-collapsed') === 'true';
+      const candidateMenuBar = !isTopBarCollapsed ? document.querySelector('[data-testid="title-menu-bar"]') : null;
+      const menuBar =
+        candidateMenuBar && getComputedStyle(candidateMenuBar).display !== 'none' ? candidateMenuBar : null;
 
       if (menuBar) {
         let pill =
@@ -1828,18 +1869,20 @@
     }
 
     // Close pinned popover when clicking outside
-    document.addEventListener('pointerdown', (e) => {
-      if (!popoverPinnedOpen) return;
-      const popover = document.getElementById(USAGE_POPOVER_ID);
-      const pill = e.target && e.target.closest ? e.target.closest('[data-testid="' + USAGE_PILL_TEST_ID + '"]') : null;
-      if (pill || (popover && popover.contains(e.target))) {
-        return;
-      }
-      popoverPinnedOpen = false;
-      if (popover) {
-        popover.setAttribute('data-visible', 'false');
-      }
-    });
+    if (hasFeature('usageLimitPill')) {
+      document.addEventListener('pointerdown', (e) => {
+        if (!popoverPinnedOpen) return;
+        const popover = document.getElementById(USAGE_POPOVER_ID);
+        const pill = e.target && e.target.closest ? e.target.closest('[data-testid="' + USAGE_PILL_TEST_ID + '"]') : null;
+        if (pill || (popover && popover.contains(e.target))) {
+          return;
+        }
+        popoverPinnedOpen = false;
+        if (popover) {
+          popover.setAttribute('data-visible', 'false');
+        }
+      });
+    }
 
     /**
      * Returns Antigravity's native `tuc` Voice Agent SVG (`18x18`, 3 audio bars + sparkle).
@@ -2223,6 +2266,97 @@
       return false;
     }
 
+    function isVoiceAgentSvg(el) {
+      const svg = el && el.querySelector ? el.querySelector('svg[viewBox="0 -960 960 960"]') : null;
+      return Boolean(svg && svg.querySelector('rect[x="167.8"]'));
+    }
+
+    /**
+     * Locates Antigravity's native Voice Agent pill or button inside a `.agy-composer-footer`
+     * (covering both `[data-testid="voice-live-pill"]` and direct Voice buttons without that
+     * wrapper in newer desktop builds), ignoring our injected switch button.
+     */
+    function findNativeVoiceControlInFooter(footer) {
+      if (!footer) return null;
+      const direct = footer.querySelector(
+        '[data-testid="voice-live-pill"], [data-testid="voice-start-button"], [data-testid="voice-end-button"], [data-testid="voice-call-end"]'
+      );
+      if (direct && direct.getAttribute('data-testid') !== VOICE_SWITCH_BTN_TEST_ID) {
+        return direct;
+      }
+
+      const buttons = footer.querySelectorAll('button');
+      for (let i = 0; i < buttons.length; i++) {
+        const btn = buttons[i];
+        if (btn.getAttribute('data-testid') === VOICE_SWITCH_BTN_TEST_ID) continue;
+        if (btn.closest('[data-testid="model-selector-trigger"]')) continue;
+        const tid = (btn.getAttribute('data-testid') || '').toLowerCase();
+        const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '')).toLowerCase();
+        if (tid.indexOf('voice') !== -1 || /\b(voice|live)\b/.test(label) || isVoiceAgentSvg(btn)) {
+          return btn;
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Finds the right-hand action button cluster and Send/Stop anchor inside `.agy-composer-footer`.
+     * Guards against matching `[data-testid="model-selector-trigger"]` or any left-hand element when
+     * the composer is streaming and only a Stop button is rendered instead of `send-button`.
+     */
+    function findComposerRightActionTarget(footer) {
+      if (!footer) return { actionGroup: null, anchorControl: null, sendBtn: null };
+
+      const isOnLeftSide = (el) => {
+        if (!el) return true;
+        if (el.closest('[data-testid="model-selector-trigger"]')) return true;
+        if (el.querySelector && el.querySelector('[data-testid="model-selector-trigger"]')) return true;
+        return false;
+      };
+
+      const sendBtn = footer.querySelector(
+        '[data-testid="send-button"], [data-testid="send-button-loading"], [data-testid="send-button-pending"], .agy-send-button'
+      );
+      const stopBtn = !sendBtn
+        ? footer.querySelector(
+            '[data-testid="stop-button"], [data-testid="cancel-button"], [data-testid*="stop"], [data-testid*="cancel"], button[aria-label*="Stop" i], button[aria-label*="Cancel" i], button[title*="Stop" i], button[title*="Cancel" i]'
+          )
+        : null;
+      const primaryBtn =
+        (sendBtn && !isOnLeftSide(sendBtn) ? sendBtn : null) ||
+        (stopBtn && !isOnLeftSide(stopBtn) ? stopBtn : null);
+
+      let actionGroup = null;
+      if (primaryBtn) {
+        const candGroup = primaryBtn.closest('.flex.items-center.gap-1\\.5') || primaryBtn.parentElement;
+        if (candGroup && candGroup !== footer && !isOnLeftSide(candGroup)) {
+          actionGroup = candGroup;
+        }
+      }
+
+      if (!actionGroup) {
+        const rightRoot = footer.lastElementChild;
+        if (rightRoot && !isOnLeftSide(rightRoot)) {
+          actionGroup = rightRoot.querySelector('.flex.items-center.gap-1\\.5') || rightRoot;
+        }
+      }
+
+      if (!actionGroup || isOnLeftSide(actionGroup)) {
+        return { actionGroup: null, anchorControl: null, sendBtn: null };
+      }
+
+      const anchorControl =
+        primaryBtn && primaryBtn.parentElement && primaryBtn.parentElement !== actionGroup
+          ? primaryBtn.parentElement
+          : primaryBtn;
+
+      return {
+        actionGroup,
+        anchorControl: anchorControl && anchorControl.parentElement === actionGroup ? anchorControl : null,
+        sendBtn: sendBtn && !isOnLeftSide(sendBtn) ? sendBtn : null
+      };
+    }
+
     /**
      * Synchronizes the one-click Voice Agent switch button inside `.agy-composer-footer`
      * (`[data-testid="agy-voice-switch-here-button"]`) in the exact native Voice Agent slot,
@@ -2234,9 +2368,14 @@
       const footers = document.querySelectorAll('.agy-composer-footer');
       for (let i = 0; i < footers.length; i++) {
         const f = footers[i];
-        const nativePill = f.querySelector('[data-testid="voice-live-pill"]');
-        if (nativePill) {
-          const pillWrap = nativePill.parentElement || nativePill;
+        const nativeControl = findNativeVoiceControlInFooter(f);
+        if (nativeControl) {
+          const pillWrap =
+            nativeControl.parentElement &&
+            nativeControl.parentElement !== f &&
+            nativeControl.parentElement.querySelectorAll('button').length <= 1
+              ? nativeControl.parentElement
+              : nativeControl;
           if (isFooterInCloudConversation(f)) {
             if (pillWrap.style.display !== 'none') {
               pillWrap.style.display = 'none';
@@ -2264,11 +2403,11 @@
       }
 
       // 1. Mount `[data-testid="agy-voice-switch-here-button"]` inside each visible local `.agy-composer-footer`
-      //    that lacks a native `[data-testid="voice-live-pill"]`.
+      //    right action cluster that lacks a native Voice Agent control.
       for (let i = 0; i < footers.length; i++) {
         const footer = footers[i];
         const isCloud = isFooterInCloudConversation(footer);
-        const hasNativeVoicePill = Boolean(footer.querySelector('[data-testid="voice-live-pill"]'));
+        const hasNativeVoicePill = Boolean(findNativeVoiceControlInFooter(footer));
         if (isCloud || hasNativeVoicePill) {
           const existing = footer.querySelector('[data-testid="' + VOICE_SWITCH_BTN_TEST_ID + '"]');
           if (existing) {
@@ -2279,16 +2418,18 @@
           continue;
         }
 
-        const sendBtn = footer.querySelector(
-          '[data-testid="send-button"], [data-testid="send-button-loading"], [data-testid="send-button-pending"], .agy-send-button'
-        );
-        const actionGroup = sendBtn
-          ? sendBtn.closest('.flex.items-center.gap-1\\.5') || sendBtn.parentElement
-          : footer.querySelector('.shrink-0.flex.items-center');
+        const rightTarget = findComposerRightActionTarget(footer);
+        const actionGroup = rightTarget.actionGroup;
+        const sendBtn = rightTarget.sendBtn;
         if (!actionGroup) continue;
 
-        let switchBtn = actionGroup.querySelector('[data-testid="' + VOICE_SWITCH_BTN_TEST_ID + '"]');
+        let switchBtn = footer.querySelector('[data-testid="' + VOICE_SWITCH_BTN_TEST_ID + '"]');
         let switchWrapper = switchBtn ? switchBtn.closest('[data-agy-voice-switch-wrapper="true"]') : null;
+        if (switchWrapper && switchWrapper.parentElement !== actionGroup) {
+          switchWrapper.remove();
+          switchBtn = null;
+          switchWrapper = null;
+        }
 
         if (!switchBtn) {
           switchWrapper = document.createElement('span');
@@ -2317,12 +2458,8 @@
           pillSpan.appendChild(switchBtn);
           switchWrapper.appendChild(pillSpan);
 
-          const anchorTarget =
-            sendBtn && sendBtn.parentElement && sendBtn.parentElement !== actionGroup
-              ? sendBtn.parentElement
-              : sendBtn;
-          if (anchorTarget && anchorTarget.parentElement === actionGroup) {
-            actionGroup.insertBefore(switchWrapper, anchorTarget);
+          if (rightTarget.anchorControl && rightTarget.anchorControl.parentElement === actionGroup) {
+            actionGroup.insertBefore(switchWrapper, rightTarget.anchorControl);
           } else {
             actionGroup.appendChild(switchWrapper);
           }
@@ -2617,7 +2754,9 @@
       } catch {}
     }
 
-    ensureDefaultCustomFlagOverrides();
+    if (hasFeature('curatedFeatureFlags')) {
+      ensureDefaultCustomFlagOverrides();
+    }
 
     let hasCleanedLegacyContextLimits = false;
     function cleanLegacyContextLimitStorage() {
@@ -4225,32 +4364,34 @@
       }
     }
 
-    document.addEventListener(
-      'pointerdown',
-      (e) => {
-        if (!activeCustomContextPopover) return;
-        const target = e.target;
-        if (
-          target &&
-          (activeCustomContextPopover.contains(target) ||
-            (activeCustomContextTriggerBtn && activeCustomContextTriggerBtn.contains(target)))
-        ) {
-          return;
-        }
-        closeCustomContextUsagePopover();
-      },
-      true
-    );
-
-    document.addEventListener(
-      'keydown',
-      (e) => {
-        if (e.key === 'Escape' && activeCustomContextPopover) {
+    if (hasFeature('contextUsageIndicator')) {
+      document.addEventListener(
+        'pointerdown',
+        (e) => {
+          if (!activeCustomContextPopover) return;
+          const target = e.target;
+          if (
+            target &&
+            (activeCustomContextPopover.contains(target) ||
+              (activeCustomContextTriggerBtn && activeCustomContextTriggerBtn.contains(target)))
+          ) {
+            return;
+          }
           closeCustomContextUsagePopover();
-        }
-      },
-      true
-    );
+        },
+        true
+      );
+
+      document.addEventListener(
+        'keydown',
+        (e) => {
+          if (e.key === 'Escape' && activeCustomContextPopover) {
+            closeCustomContextUsagePopover();
+          }
+        },
+        true
+      );
+    }
 
     /**
      * Customizes `[data-testid="context-usage-panel"]` inside the Context Window popover:
@@ -4465,22 +4606,40 @@
     }
 
     function runMainWorldPass() {
-      injectOpenInExplorerMenuItem();
-      mountUsageLimitPill();
-      syncVoiceAgentSwitchButtons();
-      syncFinishedConversationsToTop();
-      cleanLegacyContextLimitStorage();
-      ensureBottomTerminalPlacementDefault();
-      enableNativeInlineAutocomplete();
-      syncCustomContextUsageIndicators();
-      customizeContextUsagePanel();
-      const runningEmptyPath = document.querySelector('[data-testid="running-empty"] > svg > path');
-      if (runningEmptyPath && !runningEmptyPath.hasAttribute('data-agy-task-alt')) {
-        runningEmptyPath.setAttribute('data-agy-task-alt', 'true');
-        runningEmptyPath.setAttribute(
-          'd',
-          'M480.07-100q-78.84,0-148.2-29.92T211.18-211.13T129.93-331.76T100-479.93t29.92-148.2t81.22-120.68T331.8-830.07T480-860q63.2,0 119.6,19t103.47,53l-43.38,44.38q-38.77-26.69-83.99-41.54T480-800q-133,0-226.5,93.5T160-480t93.5,226.5T480-160t226.5-93.5T800-480q0-21.08-2.77-41.69t-8.31-40.08l48.46-48.84q11,30.85 16.81,63.46T860-480q0,78.85-29.92,148.2T748.87-211.15T628.24-129.93T480.07-100ZM423.23-309.85L267.08-466l42.15-42.15l114,114L817.85-789.38L860-747.23L423.23-309.85Z'
-        );
+      if (hasFeature('viewInFileExplorer')) {
+        injectOpenInExplorerMenuItem();
+      }
+      if (hasFeature('usageLimitPill')) {
+        mountUsageLimitPill();
+      }
+      if (hasFeature('voiceLiveButton')) {
+        syncVoiceAgentSwitchButtons();
+      }
+      if (hasFeature('keepFinishedAtTop')) {
+        syncFinishedConversationsToTop();
+      }
+      if (hasFeature('curatedFeatureFlags')) {
+        cleanLegacyContextLimitStorage();
+      }
+      if (hasFeature('bottomTerminalDrawer')) {
+        ensureBottomTerminalPlacementDefault();
+      }
+      if (hasFeature('inlineAutocomplete')) {
+        enableNativeInlineAutocomplete();
+      }
+      if (hasFeature('contextUsageIndicator')) {
+        syncCustomContextUsageIndicators();
+        customizeContextUsagePanel();
+      }
+      if (hasFeature('runningEmptyIcon')) {
+        const runningEmptyPath = document.querySelector('[data-testid="running-empty"] > svg > path');
+        if (runningEmptyPath && !runningEmptyPath.hasAttribute('data-agy-task-alt')) {
+          runningEmptyPath.setAttribute('data-agy-task-alt', 'true');
+          runningEmptyPath.setAttribute(
+            'd',
+            'M480.07-100q-78.84,0-148.2-29.92T211.18-211.13T129.93-331.76T100-479.93t29.92-148.2t81.22-120.68T331.8-830.07T480-860q63.2,0 119.6,19t103.47,53l-43.38,44.38q-38.77-26.69-83.99-41.54T480-800q-133,0-226.5,93.5T160-480t93.5,226.5T480-160t226.5-93.5T800-480q0-21.08-2.77-41.69t-8.31-40.08l48.46-48.84q11,30.85 16.81,63.46T860-480q0,78.85-29.92,148.2T748.87-211.15T628.24-129.93T480.07-100ZM423.23-309.85L267.08-466l42.15-42.15l114,114L817.85-789.38L860-747.23L423.23-309.85Z'
+          );
+        }
       }
     }
 
@@ -4498,7 +4657,7 @@
         childList: true,
         subtree: true
       });
-      if (document.documentElement) {
+      if (document.documentElement && hasFeature('usageLimitPill') && hasFeature('sidebarNavCollapse')) {
         const rootAttrObs = new MutationObserver(() => {
           mountUsageLimitPill();
         });
@@ -4507,39 +4666,51 @@
           attributeFilter: ['data-agy-nav-collapsed']
         });
       }
-      window.addEventListener('resize', () => {
-        requestAnimationFrame(() => {
-          mountUsageLimitPill();
-          repositionVoiceDockAboveComposer(null);
-          updateCustomContextPopoverPosition();
+      if (hasFeature('usageLimitPill') || hasFeature('voiceLiveButton') || hasFeature('contextUsageIndicator')) {
+        window.addEventListener('resize', () => {
+          requestAnimationFrame(() => {
+            if (hasFeature('usageLimitPill')) {
+              mountUsageLimitPill();
+            }
+            if (hasFeature('voiceLiveButton')) {
+              repositionVoiceDockAboveComposer(null);
+            }
+            if (hasFeature('contextUsageIndicator')) {
+              updateCustomContextPopoverPosition();
+            }
+          });
         });
-      });
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          const forceExpired =
-            hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
-          if (forceExpired) {
-            lastExpiredQuotaRefreshTs = Date.now();
-            fetchQuotaGroups(true);
-          } else if (Date.now() - lastQuotaFetchTs > 55000) {
-            fetchQuotaGroups(false);
+      }
+      if (hasFeature('usageLimitPill')) {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            const forceExpired =
+              hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
+            if (forceExpired) {
+              lastExpiredQuotaRefreshTs = Date.now();
+              fetchQuotaGroups(true);
+            } else if (Date.now() - lastQuotaFetchTs > 55000) {
+              fetchQuotaGroups(false);
+            }
+            updateUsageLimitPillUI();
           }
-          updateUsageLimitPillUI();
-        }
-      });
+        });
+      }
       runMainWorldPass();
-      setTimeout(() => fetchQuotaGroups(false), 1200);
-      setInterval(() => {
-        if (document.visibilityState !== 'hidden') {
-          const forceExpired =
-            hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
-          if (forceExpired) {
-            lastExpiredQuotaRefreshTs = Date.now();
+      if (hasFeature('usageLimitPill')) {
+        setTimeout(() => fetchQuotaGroups(false), 1200);
+        setInterval(() => {
+          if (document.visibilityState !== 'hidden') {
+            const forceExpired =
+              hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
+            if (forceExpired) {
+              lastExpiredQuotaRefreshTs = Date.now();
+            }
+            fetchQuotaGroups(forceExpired);
+            updateUsageLimitPillUI();
           }
-          fetchQuotaGroups(forceExpired);
-          updateUsageLimitPillUI();
-        }
-      }, 60000);
+        }, 60000);
+      }
     }
   }
 
@@ -4547,11 +4718,21 @@
    * Injects `initMainWorldBridge` into the renderer's main JavaScript world.
    */
   function ensureMainWorldBridgeInjected() {
-    if (mainWorldInjected || !g.document || !g.document.body) {
+    const needsMainWorld =
+      isFeatureEnabled('usageLimitPill') ||
+      isFeatureEnabled('voiceLiveButton') ||
+      isFeatureEnabled('viewInFileExplorer') ||
+      isFeatureEnabled('keepFinishedAtTop') ||
+      isFeatureEnabled('bottomTerminalDrawer') ||
+      isFeatureEnabled('inlineAutocomplete') ||
+      isFeatureEnabled('contextUsageIndicator') ||
+      isFeatureEnabled('curatedFeatureFlags') ||
+      isFeatureEnabled('runningEmptyIcon');
+    if (!needsMainWorld || mainWorldInjected || !g.document || !g.document.body) {
       return;
     }
     mainWorldInjected = true;
-    const code = '(' + initMainWorldBridge.toString() + ')();';
+    const code = '(' + initMainWorldBridge.toString() + ')(' + JSON.stringify(FEATURES) + ');';
     if (webFrame && typeof webFrame.executeJavaScript === 'function') {
       try {
         void webFrame.executeJavaScript(code).catch(() => undefined);
@@ -4583,9 +4764,10 @@
       return;
     }
 
-    const styleEl = doc.createElement('style');
-    styleEl.id = STYLE_ELEMENT_ID;
-    styleEl.textContent = `
+    const cssParts = [];
+
+    if (isFeatureEnabled('sidebarNavCollapse')) {
+      cssParts.push(`
       /* 1. Hide the 3-item top navigation block (+ New Conversation, Automations, Customizations) */
       html[${ATTR_COLLAPSED}="true"] [data-testid="sidebar-navigation-items"],
       html[${ATTR_COLLAPSED}="true"] div.px-2:has(> [data-testid="sidebar-navigation-items"]),
@@ -4609,21 +4791,13 @@
         display: none !important;
       }
 
-      /* Reserve space on the top-right for Windows native titleBarOverlay (- [] X) when the 35px top bar is hidden.
-         Applied to the inner flex child (> div) so Z's content-box width changes and triggers Antigravity's
-         ResizeObserver on Z to update --right-cluster-width automatically.
-         NOTE: Target div[data-active-tab-id] specifically (the 40px top tab bar in jIc), NOT > div:first-child,
-         because VHc (the inner tab content wrapper) also has data-side-panel-focus-scope="true". */
+      /* Reserve space on the top-right for Windows native titleBarOverlay (- [] X) when the 35px top bar is hidden. */
       html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.right-0.z-50 > div {
         padding-right: max(138px, calc(100vw - env(titlebar-area-width, 100vw))) !important;
       }
       html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"]:not([style*="padding-right: 8px"]),
       html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]) {
         padding-right: max(8px, calc(var(--right-cluster-width, 146px) - 4px - var(--aux-pane-width, 0px) - var(--card-gap-right, 0px))) !important;
-      }
-      [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]) {
-        opacity: 1 !important;
-        pointer-events: auto !important;
       }
       html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] {
         padding-right: calc(var(--right-cluster-width, 218px) + 4px) !important;
@@ -4657,6 +4831,15 @@
         -webkit-app-region: no-drag !important;
       }
 
+      button[data-testid="${TOGGLE_TEST_ID}"] {
+        -webkit-app-region: no-drag !important;
+        position: relative;
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('headerSettings')) {
+      cssParts.push(`
       /* 3. Hide the bottom Settings footer bar in the left sidebar so Conversations extends to the bottom */
       [role="navigation"][aria-label="Sidebar"] {
         padding-bottom: 0 !important;
@@ -4668,9 +4851,20 @@
         display: none !important;
       }
 
-      /* Fallback header button styling */
-      button[data-testid="${TOGGLE_TEST_ID}"],
-      button[data-testid="${HEADER_SETTINGS_TEST_ID}"],
+      button[data-testid="${HEADER_SETTINGS_TEST_ID}"] {
+        -webkit-app-region: no-drag !important;
+        position: relative;
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('usageLimitPill')) {
+      cssParts.push(`
+      [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]) {
+        opacity: 1 !important;
+        pointer-events: auto !important;
+      }
+
       button[data-testid="header-usage-limit-pill"] {
         -webkit-app-region: no-drag !important;
         position: relative;
@@ -4701,50 +4895,6 @@
         color: #a78bfa;
         background: rgba(139, 92, 246, 0.18);
         letter-spacing: 0.01em;
-      }
-
-      /* Hide redundant Usage section inside the Context Window popover */
-      [data-testid="context-usage-panel"] + div.border-t {
-        display: none !important;
-      }
-
-      @keyframes agy-compact-spin {
-        0% { transform: rotate(0deg); }
-        100% { transform: rotate(360deg); }
-      }
-      .agy-compact-spinner {
-        animation: agy-compact-spin 0.75s linear infinite;
-      }
-
-      /* Native-matched floating tooltip */
-      #${TOOLTIP_ELEMENT_ID} {
-        position: fixed;
-        z-index: 99999;
-        pointer-events: none;
-        opacity: 0;
-        transform: translateY(-2px);
-        transition: opacity 120ms ease, transform 120ms ease;
-        background-color: var(--popover, #1e1e22);
-        color: var(--popover-foreground, #f4f4f5);
-        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
-        border-radius: 6px;
-        padding: 4px 8px;
-        font-size: 12px;
-        line-height: 16px;
-        font-family: inherit;
-        white-space: nowrap;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
-        display: flex;
-        align-items: center;
-        gap: 6px;
-      }
-      #${TOOLTIP_ELEMENT_ID}[data-visible="true"] {
-        opacity: 1;
-        transform: translateY(0);
-      }
-      #${TOOLTIP_ELEMENT_ID} .agy-tt-kbd {
-        color: var(--muted-foreground, #a1a1aa);
-        font-size: 11px;
       }
 
       /* Floating Usage Limit breakdown popover */
@@ -4853,7 +5003,63 @@
         font-size: 11px;
         color: var(--muted-foreground, #a1a1aa);
       }
+      `);
+    }
 
+    if (isFeatureEnabled('contextUsageIndicator')) {
+      cssParts.push(`
+      /* Hide redundant Usage section inside the Context Window popover */
+      [data-testid="context-usage-panel"] + div.border-t {
+        display: none !important;
+      }
+
+      @keyframes agy-compact-spin {
+        0% { transform: rotate(0deg); }
+        100% { transform: rotate(360deg); }
+      }
+      .agy-compact-spinner {
+        animation: agy-compact-spin 0.75s linear infinite;
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('sidebarNavCollapse') || isFeatureEnabled('headerSettings')) {
+      cssParts.push(`
+      /* Native-matched floating tooltip */
+      #${TOOLTIP_ELEMENT_ID} {
+        position: fixed;
+        z-index: 99999;
+        pointer-events: none;
+        opacity: 0;
+        transform: translateY(-2px);
+        transition: opacity 120ms ease, transform 120ms ease;
+        background-color: var(--popover, #1e1e22);
+        color: var(--popover-foreground, #f4f4f5);
+        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 12px;
+        line-height: 16px;
+        font-family: inherit;
+        white-space: nowrap;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      #${TOOLTIP_ELEMENT_ID}[data-visible="true"] {
+        opacity: 1;
+        transform: translateY(0);
+      }
+      #${TOOLTIP_ELEMENT_ID} .agy-tt-kbd {
+        color: var(--muted-foreground, #a1a1aa);
+        font-size: 11px;
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('onyxSidebarPolish')) {
+      cssParts.push(`
       /* 5. Native-flush Onyx sidebar unread & pending-approval indicators (preserves --row-bg hover fade) */
       .agy-sidebar-row[data-selected="false"]:has([data-testid="status-unread-dot"], [data-testid="attention-dot"]) .text-secondary-foreground {
         color: var(--foreground) !important;
@@ -4879,7 +5085,11 @@
       .agy-sidebar-row span:has(> [data-testid="attention-dot"]) > span:first-child .opacity-70 {
         opacity: 0.95 !important;
       }
+      `);
+    }
 
+    if (isFeatureEnabled('inlineCodePills')) {
+      cssParts.push(`
       /* 6. Soft borderless inline code pills (scoped strictly outside <pre> and adaptive across dark/light themes) */
       .agy-sheet :is(.prose, [class*="markdown"], [data-testid*="message"]) code:not(pre code) {
         border: none !important;
@@ -4888,7 +5098,16 @@
         background-color: color-mix(in srgb, currentColor 8.5%, transparent) !important;
         font-weight: 450 !important;
       }
-    `;
+      `);
+    }
+
+    if (cssParts.length === 0) {
+      return;
+    }
+
+    const styleEl = doc.createElement('style');
+    styleEl.id = STYLE_ELEMENT_ID;
+    styleEl.textContent = cssParts.join('\n');
     doc.head.appendChild(styleEl);
   }
 
@@ -5249,7 +5468,7 @@
       const text = optBtn.textContent ? optBtn.textContent.trim() : '';
 
       // 1. Antigravity menu -> inject Changelog below Version X.Y.Z
-      if (text.startsWith('Version ')) {
+      if (isFeatureEnabled('changelogMenuItem') && text.startsWith('Version ')) {
         const versionRow = optBtn.parentElement;
         const dropdownMenu = versionRow ? versionRow.parentElement : null;
         if (versionRow && dropdownMenu && !dropdownMenu.querySelector(`button[${ATTR_CHANGELOG_OPTION}="true"]`)) {
@@ -5276,7 +5495,7 @@
       }
 
       // 2. View menu -> add Reload (Ctrl+R) and shortcut hints (Ctrl++, Ctrl+-, Ctrl+0)
-      if (text === 'Zoom In') {
+      if (isFeatureEnabled('viewMenuEnhancements') && text === 'Zoom In') {
         const zoomInRow = optBtn.parentElement;
         const viewDropdown = zoomInRow ? zoomInRow.parentElement : null;
         if (zoomInRow && viewDropdown && !viewDropdown.getAttribute('data-agy-view-enhanced')) {
@@ -5328,8 +5547,17 @@
 
     ensureStylesInjected();
     ensureMainWorldBridgeInjected();
-    tagStructuralTargets();
-    injectChangelogMenuItem();
+
+    if (isFeatureEnabled('sidebarNavCollapse') || isFeatureEnabled('headerSettings')) {
+      tagStructuralTargets();
+    }
+    if (isFeatureEnabled('changelogMenuItem') || isFeatureEnabled('viewMenuEnhancements')) {
+      injectChangelogMenuItem();
+    }
+
+    if (!isFeatureEnabled('sidebarNavCollapse') && !isFeatureEnabled('headerSettings')) {
+      return;
+    }
 
     // Remove any legacy button if present.
     for (const legacyBtn of doc.querySelectorAll(`button[data-testid="${LEGACY_TOPBAR_TEST_ID}"]`)) {
@@ -5451,7 +5679,7 @@
             activeEl.closest('.xterm, .xterm-helper-textarea')
         );
 
-        if (e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (isFeatureEnabled('zoomAndReloadShortcuts') && e.key === 'F5' && !e.ctrlKey && !e.metaKey && !e.altKey) {
           if (!inXterm || e.shiftKey) {
             e.preventDefault();
             e.stopPropagation();
@@ -5465,14 +5693,20 @@
         if (!isCmdOrCtrl) return;
 
         // Ctrl+Alt+M: toggle top bar and sidebar navigation items
-        if (e.altKey && !e.shiftKey && e.key && e.key.toLowerCase() === SHORTCUT_KEY) {
+        if (
+          isFeatureEnabled('sidebarNavCollapse') &&
+          e.altKey &&
+          !e.shiftKey &&
+          e.key &&
+          e.key.toLowerCase() === SHORTCUT_KEY
+        ) {
           e.preventDefault();
           e.stopPropagation();
           toggleSidebarNav();
           return;
         }
 
-        if (e.altKey) return;
+        if (e.altKey || !isFeatureEnabled('zoomAndReloadShortcuts')) return;
 
         // Ctrl+R / Ctrl+Shift+R: reload window (unless typing inside an active xterm terminal)
         if (e.key && e.key.toLowerCase() === 'r') {
@@ -5520,30 +5754,32 @@
       true
     );
 
-    g.addEventListener(
-      'click',
-      (e) => {
-        const target = e.target && typeof e.target.closest === 'function'
-          ? e.target.closest('button[data-testid="title-menu-bar-option"]')
-          : null;
-        if (!target || !target.textContent) return;
-        const txt = target.textContent.trim();
-        if (txt.startsWith('Reset Zoom')) {
-          e.preventDefault();
-          e.stopPropagation();
-          triggerResetZoom();
-        } else if (txt.startsWith('Zoom In')) {
-          e.preventDefault();
-          e.stopPropagation();
-          triggerZoomIn();
-        } else if (txt.startsWith('Zoom Out')) {
-          e.preventDefault();
-          e.stopPropagation();
-          triggerZoomOut();
-        }
-      },
-      true
-    );
+    if (isFeatureEnabled('zoomAndReloadShortcuts')) {
+      g.addEventListener(
+        'click',
+        (e) => {
+          const target = e.target && typeof e.target.closest === 'function'
+            ? e.target.closest('button[data-testid="title-menu-bar-option"]')
+            : null;
+          if (!target || !target.textContent) return;
+          const txt = target.textContent.trim();
+          if (txt.startsWith('Reset Zoom')) {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerResetZoom();
+          } else if (txt.startsWith('Zoom In')) {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerZoomIn();
+          } else if (txt.startsWith('Zoom Out')) {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerZoomOut();
+          }
+        },
+        true
+      );
+    }
   }
 
   /**
@@ -5551,7 +5787,11 @@
    */
   function initSidebarToggleMod() {
     if (g.document?.documentElement && typeof g.document.documentElement.setAttribute === 'function') {
-      g.document.documentElement.setAttribute(ATTR_COLLAPSED, String(isCollapsed));
+      if (isFeatureEnabled('sidebarNavCollapse')) {
+        g.document.documentElement.setAttribute(ATTR_COLLAPSED, String(isCollapsed));
+      } else {
+        g.document.documentElement.removeAttribute(ATTR_COLLAPSED);
+      }
     }
 
     try {
@@ -5559,53 +5799,8 @@
       if (ls) {
         const storageKey = 'jetski.developer.customFlagOverrides';
         const migrationKey = 'agy.contextIndicatorDisabled.v1';
-        ls.removeItem('agy.contextWindowLimit.v1');
-        ls.removeItem('agy.contextWindowLimitByConvo.v1');
-
-        let diskItems = null;
-        if (ipcRenderer && typeof ipcRenderer.sendSync === 'function') {
-          try {
-            const synced = ipcRenderer.sendSync('storage:get-items-sync');
-            if (synced && typeof synced === 'object') {
-              diskItems = synced;
-            }
-          } catch {}
-        }
-
-        const alreadyMigrated =
-          (diskItems && diskItems[migrationKey] === 'true') ||
-          ls.getItem(migrationKey) === 'true';
-        if (alreadyMigrated) {
-          ls.setItem(migrationKey, 'true');
-        }
-
-        const raw = ls.getItem(storageKey);
-        let current = {};
-        if (raw) {
-          try {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              current = parsed;
-            }
-          } catch {}
-        }
-        let changed = false;
-        if (current['enable-voice-remote'] !== false) {
-          current['enable-voice-remote'] = false;
-          changed = true;
-        }
-        if (current['enable-voice-remote-control'] !== false) {
-          current['enable-voice-remote-control'] = false;
-          changed = true;
-        }
-        if (!alreadyMigrated) {
-          ls.setItem(migrationKey, 'true');
-          if (current['enable-context-usage-indicator'] !== false) {
-            current['enable-context-usage-indicator'] = false;
-            changed = true;
-          }
-        }
-        for (const [k, v] of [
+        const minimalCleanupKey = 'agy.minimalFlagsCleaned.v2';
+        const CURATED_MOD_FLAGS = [
           ['enable-developer-mode', true],
           ['enable-context-usage-indicator', false],
           ['enable-compact-slash-command', true],
@@ -5621,12 +5816,100 @@
           ['enable-fork-at-historical-step', true],
           ['enable-fork-in-new-worktree', true],
           ['enable-side-question-rework', true]
-        ]) {
-          if (typeof current[k] !== 'boolean') {
-            current[k] = v;
+        ];
+        ls.removeItem('agy.contextWindowLimit.v1');
+        ls.removeItem('agy.contextWindowLimitByConvo.v1');
+
+        let diskItems = null;
+        if (ipcRenderer && typeof ipcRenderer.sendSync === 'function') {
+          try {
+            const synced = ipcRenderer.sendSync('storage:get-items-sync');
+            if (synced && typeof synced === 'object') {
+              diskItems = synced;
+            }
+          } catch {}
+        }
+
+        const raw = ls.getItem(storageKey) || (diskItems && diskItems[storageKey]) || '';
+        let current = {};
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              current = parsed;
+            }
+          } catch {}
+        }
+
+        let changed = false;
+        const diskUpdates = {};
+        let hasDiskUpdates = false;
+
+        if (isFeatureEnabled('voiceLiveButton')) {
+          if (current['enable-voice-remote'] !== false) {
+            current['enable-voice-remote'] = false;
+            changed = true;
+          }
+          if (current['enable-voice-remote-control'] !== false) {
+            current['enable-voice-remote-control'] = false;
             changed = true;
           }
         }
+
+        if (isFeatureEnabled('curatedFeatureFlags')) {
+          const alreadyMigrated =
+            (diskItems && diskItems[migrationKey] === 'true') ||
+            ls.getItem(migrationKey) === 'true';
+          if (alreadyMigrated) {
+            ls.setItem(migrationKey, 'true');
+          } else {
+            ls.setItem(migrationKey, 'true');
+            if (current['enable-context-usage-indicator'] !== false) {
+              current['enable-context-usage-indicator'] = false;
+              changed = true;
+            }
+          }
+          for (const [k, v] of CURATED_MOD_FLAGS) {
+            if (typeof current[k] !== 'boolean') {
+              current[k] = v;
+              changed = true;
+            }
+          }
+          if (!diskItems || diskItems[migrationKey] !== 'true') {
+            diskUpdates[migrationKey] = 'true';
+            diskUpdates.contextUsageIndicatorEnabled = 'false';
+            hasDiskUpdates = true;
+          }
+        } else {
+          // Minimal mode: strip previously injected curated flags once so Antigravity uses its native defaults.
+          const alreadyCleaned =
+            (diskItems && diskItems[minimalCleanupKey] === 'true') ||
+            ls.getItem(minimalCleanupKey) === 'true';
+          if (!alreadyCleaned) {
+            ls.setItem(minimalCleanupKey, 'true');
+            for (const [k] of CURATED_MOD_FLAGS) {
+              if (k in current) {
+                delete current[k];
+                changed = true;
+              }
+            }
+            if (!isFeatureEnabled('voiceLiveButton')) {
+              if ('enable-voice-remote' in current) {
+                delete current['enable-voice-remote'];
+                changed = true;
+              }
+              if ('enable-voice-remote-control' in current) {
+                delete current['enable-voice-remote-control'];
+                changed = true;
+              }
+            }
+            if (!diskItems || diskItems[minimalCleanupKey] !== 'true') {
+              diskUpdates[minimalCleanupKey] = 'true';
+              hasDiskUpdates = true;
+            }
+          }
+        }
+
         const serializedFlags = JSON.stringify(current);
         if (changed) {
           ls.setItem(storageKey, serializedFlags);
@@ -5640,16 +5923,9 @@
           } catch {}
         }
         if (ipcRenderer && typeof ipcRenderer.invoke === 'function') {
-          const diskUpdates = {};
-          let hasDiskUpdates = false;
           if (changed) {
             diskUpdates[storageKey] = serializedFlags;
             diskUpdates['jetski.developer.customFlagOverrides.migrated'] = 'true';
-            hasDiskUpdates = true;
-          }
-          if (!diskItems || diskItems[migrationKey] !== 'true') {
-            diskUpdates[migrationKey] = 'true';
-            diskUpdates.contextUsageIndicatorEnabled = 'false';
             hasDiskUpdates = true;
           }
           if (!diskItems || 'agy.contextWindowLimit.v1' in diskItems) {
@@ -5667,9 +5943,15 @@
       }
     } catch {}
 
-    registerOpenFolderBridgeListener();
-    registerKeyboardShortcut();
-    syncWithMainProcessStorage();
+    if (isFeatureEnabled('viewInFileExplorer')) {
+      registerOpenFolderBridgeListener();
+    }
+    if (isFeatureEnabled('sidebarNavCollapse') || isFeatureEnabled('zoomAndReloadShortcuts')) {
+      registerKeyboardShortcut();
+    }
+    if (isFeatureEnabled('sidebarNavCollapse')) {
+      syncWithMainProcessStorage();
+    }
 
     let rafPending = false;
     const scheduleMount = () => {

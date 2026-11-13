@@ -23,6 +23,11 @@
     const { fileURLToPath } = require('url');
 
     const runtimeCfg = (typeof globalThis !== 'undefined' && globalThis.__AGY_SIDEBAR_MOD_CONFIG__) || {};
+    const isFeatureEnabled = (name) => {
+      const cfg = (typeof globalThis !== 'undefined' && globalThis.__AGY_SIDEBAR_MOD_CONFIG__) || runtimeCfg;
+      const f = cfg && cfg.features;
+      return f && typeof f === 'object' ? Boolean(f[name]) : true;
+    };
     const CONFIG_FILENAME = runtimeCfg.preferencesFileName || 'sidebar-toggle-config.json';
     const DEFAULT_COLLAPSED = typeof runtimeCfg.collapsedByDefault === 'boolean' ? runtimeCfg.collapsedByDefault : true;
     const GET_CHANNEL = 'agy-sidebar-toggle:get-config';
@@ -257,6 +262,7 @@
             preferencesFileName: parsedCfg.preferencesFileName,
             storageKey: parsedCfg.storageKey,
             marker: parsedCfg.marker,
+            features: parsedCfg.features && typeof parsedCfg.features === 'object' ? parsedCfg.features : null,
             modRootDir: modRoot
           };
         }
@@ -362,6 +368,7 @@
                 preferencesFileName: parsedCfg.preferencesFileName,
                 storageKey: parsedCfg.storageKey,
                 marker: parsedCfg.marker,
+                features: parsedCfg.features && typeof parsedCfg.features === 'object' ? parsedCfg.features : null,
                 modRootDir: modRoot
               };
             }
@@ -556,6 +563,7 @@
         wc._agyReloadFallbackBound = true;
         wc.on('before-input-event', (event, input) => {
           try {
+            if (!isFeatureEnabled('zoomAndReloadShortcuts')) return;
             if (!input || input.type !== 'keyDown') return;
             const key = String(input.key || '').toLowerCase();
             const isMod = process.platform === 'darwin' ? input.meta : input.control;
@@ -572,19 +580,21 @@
       app.on('web-contents-created', (_e, wc) => bindMainReloadFallback(wc));
 
       const COHORT_ONE_UPDATER_ID = '00000000-0000-5000-8000-000000000001';
-      try {
-        const updaterIdFile = path.join(app.getPath('userData'), '.updaterId');
-        let currentUpdaterId = '';
-        if (fs.existsSync(updaterIdFile)) {
-          currentUpdaterId = fs.readFileSync(updaterIdFile, 'utf8');
-        }
-        if (currentUpdaterId !== COHORT_ONE_UPDATER_ID) {
-          fs.writeFileSync(updaterIdFile, COHORT_ONE_UPDATER_ID, 'utf8');
-        }
-      } catch {}
+      if (isFeatureEnabled('dayOneUpdaterCohort')) {
+        try {
+          const updaterIdFile = path.join(app.getPath('userData'), '.updaterId');
+          let currentUpdaterId = '';
+          if (fs.existsSync(updaterIdFile)) {
+            currentUpdaterId = fs.readFileSync(updaterIdFile, 'utf8');
+          }
+          if (currentUpdaterId !== COHORT_ONE_UPDATER_ID) {
+            fs.writeFileSync(updaterIdFile, COHORT_ONE_UPDATER_ID, 'utf8');
+          }
+        } catch {}
+      }
 
       const spawnPostUpdateRepatcher = () => {
-        if (hookState.repatcherSpawned) return;
+        if (!isFeatureEnabled('dayOneUpdaterCohort') || hookState.repatcherSpawned) return;
         hookState.repatcherSpawned = true;
         try {
           const latestCfg = (typeof globalThis !== 'undefined' && globalThis.__AGY_SIDEBAR_MOD_CONFIG__) || runtimeCfg;
@@ -620,51 +630,53 @@
         } catch {}
       };
 
-      try {
-        const { autoUpdater } = require('electron-updater');
-        if (autoUpdater) {
-          autoUpdater.isUserWithinRollout = () => true;
-          autoUpdater.requestHeaders = Object.assign({}, autoUpdater.requestHeaders || {}, {
-            'x-user-staging-id': COHORT_ONE_UPDATER_ID
-          });
-          if (autoUpdater.stagingUserIdPromise && typeof autoUpdater.stagingUserIdPromise === 'object') {
-            autoUpdater.stagingUserIdPromise._value = COHORT_ONE_UPDATER_ID;
-          }
-          if (!hookState.origCheckForUpdates) {
-            hookState.origCheckForUpdates = autoUpdater.checkForUpdates.bind(autoUpdater);
-            autoUpdater.checkForUpdates = function (...args) {
-              try {
-                this.requestHeaders = Object.assign({}, this.requestHeaders || {}, {
-                  'x-user-staging-id': COHORT_ONE_UPDATER_ID
-                });
-              } catch {}
-              return hookState.origCheckForUpdates(...args);
-            };
-          }
-          autoUpdater.on('before-quit-for-update', spawnPostUpdateRepatcher);
-          if (!hookState.origQuitAndInstall) {
-            hookState.origQuitAndInstall = autoUpdater.quitAndInstall.bind(autoUpdater);
-            autoUpdater.quitAndInstall = function (...args) {
-              spawnPostUpdateRepatcher();
-              return hookState.origQuitAndInstall(...args);
-            };
-          }
-        }
-      } catch {}
-
-      app.on('will-quit', () => {
+      if (isFeatureEnabled('dayOneUpdaterCohort')) {
         try {
-          const pendingInfo = path.join(
-            process.env.LOCALAPPDATA || '',
-            'antigravity-updater',
-            'pending',
-            'update-info.json'
-          );
-          if (fs.existsSync(pendingInfo)) {
-            spawnPostUpdateRepatcher();
+          const { autoUpdater } = require('electron-updater');
+          if (autoUpdater) {
+            autoUpdater.isUserWithinRollout = () => true;
+            autoUpdater.requestHeaders = Object.assign({}, autoUpdater.requestHeaders || {}, {
+              'x-user-staging-id': COHORT_ONE_UPDATER_ID
+            });
+            if (autoUpdater.stagingUserIdPromise && typeof autoUpdater.stagingUserIdPromise === 'object') {
+              autoUpdater.stagingUserIdPromise._value = COHORT_ONE_UPDATER_ID;
+            }
+            if (!hookState.origCheckForUpdates) {
+              hookState.origCheckForUpdates = autoUpdater.checkForUpdates.bind(autoUpdater);
+              autoUpdater.checkForUpdates = function (...args) {
+                try {
+                  this.requestHeaders = Object.assign({}, this.requestHeaders || {}, {
+                    'x-user-staging-id': COHORT_ONE_UPDATER_ID
+                  });
+                } catch {}
+                return hookState.origCheckForUpdates(...args);
+              };
+            }
+            autoUpdater.on('before-quit-for-update', spawnPostUpdateRepatcher);
+            if (!hookState.origQuitAndInstall) {
+              hookState.origQuitAndInstall = autoUpdater.quitAndInstall.bind(autoUpdater);
+              autoUpdater.quitAndInstall = function (...args) {
+                spawnPostUpdateRepatcher();
+                return hookState.origQuitAndInstall(...args);
+              };
+            }
           }
         } catch {}
-      });
+
+        app.on('will-quit', () => {
+          try {
+            const pendingInfo = path.join(
+              process.env.LOCALAPPDATA || '',
+              'antigravity-updater',
+              'pending',
+              'update-info.json'
+            );
+            if (fs.existsSync(pendingInfo)) {
+              spawnPostUpdateRepatcher();
+            }
+          } catch {}
+        });
+      }
 
       app.on('window-all-closed', () => {
         try {

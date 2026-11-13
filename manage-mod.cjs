@@ -46,6 +46,7 @@ function loadPayloadsWithConfig(config) {
     preferencesFileName: config.preferencesFileName,
     storageKey: config.storageKey,
     marker: config.marker,
+    features: config.features && typeof config.features === 'object' ? config.features : null,
     modRootDir: ROOT_DIR
   })};\n`;
   const livePreloadSyncLoader = `;(()=>{let ok=false;try{const e=typeof electron_1!=='undefined'?electron_1:require('electron');const r=e&&e.ipcRenderer&&typeof e.ipcRenderer.sendSync==='function'?e.ipcRenderer.sendSync('agy-sidebar-toggle:get-live-preload-sync'):null;if(r&&r.ok&&typeof r.code==='string'&&r.code.length>0){if(r.config)globalThis.__AGY_SIDEBAR_MOD_CONFIG__=r.config;new Function('require','electron_1',r.code)(require,e);ok=true;}}catch(err){console.error('[agy-sidebar-toggle] Live preload sync error:',err);}globalThis.__AGY_PRELOAD_LIVE_LOADED__=ok;})();\n`;
