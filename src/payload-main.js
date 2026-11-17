@@ -18,6 +18,7 @@
   try {
     const { app, ipcMain, shell } = require('electron');
     const fs = require('fs');
+    const os = require('os');
     const path = require('path');
     const vm = require('vm');
     const { fileURLToPath } = require('url');
@@ -33,6 +34,7 @@
     const GET_CHANNEL = 'agy-sidebar-toggle:get-config';
     const SAVE_CHANNEL = 'agy-sidebar-toggle:save-config';
     const OPEN_FOLDER_CHANNEL = 'agy-sidebar-toggle:open-folder';
+    const RESOLVE_THREAD_FOLDER_CHANNEL = 'agy-sidebar-toggle:resolve-thread-folder';
     const RELOAD_WINDOW_CHANNEL = 'agy-sidebar-toggle:reload-window';
     const LIVE_PRELOAD_SYNC_CHANNEL = 'agy-sidebar-toggle:get-live-preload-sync';
 
@@ -491,9 +493,28 @@
     ipcMain.removeHandler(OPEN_FOLDER_CHANNEL);
     ipcMain.removeHandler(RELOAD_WINDOW_CHANNEL);
     ipcMain.removeAllListeners(LIVE_PRELOAD_SYNC_CHANNEL);
+    ipcMain.removeAllListeners(RESOLVE_THREAD_FOLDER_CHANNEL);
 
     ipcMain.on(LIVE_PRELOAD_SYNC_CHANNEL, (event) => {
       event.returnValue = loadFreshLivePreloadBundle();
+    });
+
+    ipcMain.on(RESOLVE_THREAD_FOLDER_CHANNEL, (event, cascadeId) => {
+      try {
+        const id = typeof cascadeId === 'string' ? cascadeId.trim() : '';
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+          event.returnValue = '';
+          return;
+        }
+        const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', id);
+        if (fs.existsSync(brainDir) && fs.statSync(brainDir).isDirectory()) {
+          event.returnValue = brainDir;
+          return;
+        }
+        event.returnValue = '';
+      } catch {
+        event.returnValue = '';
+      }
     });
 
     ipcMain.handle(GET_CHANNEL, () => {

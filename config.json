@@ -1,6 +1,6 @@
 {
   "modName": "antigravity-sidebar-toggle",
-  "version": "1.10.2",
+  "version": "1.10.5",
   "collapsedByDefault": true,
   "shortcutKey": "m",
   "storageKey": "agy.sidebarNavCollapsed.v1",
@@ -13,7 +13,7 @@
     "changelogMenuItem": true,
     "sidebarNavCollapse": false,
     "headerSettings": false,
-    "viewInFileExplorer": false,
+    "viewInFileExplorer": true,
     "keepFinishedAtTop": false,
     "viewMenuEnhancements": false,
     "zoomAndReloadShortcuts": false,
@@ -27,5 +27,5 @@
     "runningEmptyIcon": false,
     "dayOneUpdaterCohort": false
   },
-  "description": "Modular Electron ASAR UI patch for Google Antigravity Desktop. Currently configured with the top-bar Usage Limit pill (left-click and hover force-refresh, plus Claude/GPT fallback when Gemini hits 0%), the bottom composer Antigravity Live / Voice Agent button, and the Changelog item in the top-left Antigravity menu enabled; all other sidebar, menu, shortcut, and feature-flag tweaks are toggled off via features in config.json."
+  "description": "Modular Electron ASAR UI patch for Google Antigravity Desktop. Currently configured with the top-bar Usage Limit pill (fractional percentages, left-click and hover force-refresh, plus Claude/GPT fallback when Gemini hits 0%), the bottom composer Antigravity Live / Voice Agent button, the Changelog item in the top-left Antigravity menu, and View in File Explorer in thread 3-dot menus enabled; all other sidebar, menu, shortcut, and feature-flag tweaks are toggled off via features in config.json."
 }

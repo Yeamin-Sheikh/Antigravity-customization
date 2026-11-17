@@ -1,6 +1,6 @@
 # Antigravity customization
 
-![Version](https://img.shields.io/badge/version-1.10.2-blue)
+![Version](https://img.shields.io/badge/version-1.10.5-blue)
 ![Target](https://img.shields.io/badge/Antigravity_Desktop-2.32.0%2B-4f46e5)
 ![Platform](https://img.shields.io/badge/platform-Windows_x64-0078d4)
 ![Runtime](https://img.shields.io/badge/runtime-Node.js_18%2B-339933)
@@ -15,7 +15,7 @@ Zero-dependency Electron ASAR binary patcher and UI customization suite for Goog
 | :--- | :--- | :--- | :--- |
 | Unified top-bar and sidebar toggle | `[data-testid="sidebar-nav-collapse-toggle"]` | `Ctrl+Alt+M` | Adds a flush Google Material Symbols `MenuIcon` button next to the sidebar search button that collapses or restores both the 3-item sidebar navigation block (`New Conversation`, `Automations`, `Customizations`) and the 35px top menu bar (`Antigravity`, `Workspace`, `View`, `Window`) together. |
 | Top-header Settings button | `[data-testid="header-settings-button"]` | None | Places a native `SettingsIcon` button beside the hamburger toggle in the top-left header bar and hides the bottom Settings footer bar so the `Conversations` list extends to the bottom of the window. |
-| View in File Explorer (3-dot menu) | `[data-testid="conversation-open-folder-menu-item"]` | None | Injects a flush `View in File Explorer` option inside the 3-dot conversation hover menu (`[data-testid="conversation-kebab"]`) whenever that conversation thread is connected to a local project folder on disk. |
+| View in File Explorer / Show in GitHub | `[data-testid="conversation-open-folder-menu-item"]`, `[data-testid="conversation-open-github-menu-item"]` | None | Injects `View in File Explorer` inside the 3-dot conversation menu (`[data-testid="conversation-kebab"]`) for attached local project folders and local `No Project` threads with an existing `~/.gemini/antigravity/brain/<cascadeId>` folder, or `Show in GitHub` for Cloud threads connected to a GitHub repository. |
 | Always-on Usage Limit pill | `[data-testid="header-usage-limit-pill"]` | Left-click / Hover | Mounts a compact `h-7` usage indicator pill directly to the left of the top-right 3-dot button and `Open IDE` toolbar (or on `[data-testid="title-menu-bar"]` when visible), displaying both the 5-hour and weekly remaining quota percentages, reset countdowns, a hover breakdown popover, and instant left-click or hover force-refresh with a ring spin animation. |
 | Keep finished threads at top of Idle list | `trajectorySummaries/applyOptimisticLastUserInputTime` | None | Automatically syncs `lastUserInputTime` to the latest completion/modification timestamp when a conversation finishes working (or for cloud threads where `lastUserInputTime` is omitted) and prepends to `projectsConversationOrder` under custom sort so finished conversations stay at the top of the `Idle` list instead of dropping down. |
 | One-click Voice Agent switch | `[data-testid="agy-voice-switch-here-button"]` | None | Keeps the Voice Agent button mounted inside the current conversation's composer bar when a Voice Agent session is active in another thread, ending the previous session and activating Voice Agent mode in the current thread in one click while lifting the floating voice dock cleanly above the composer box so they never overlap. |
@@ -114,8 +114,8 @@ Edit `config.json` before running `node manage-mod.cjs install` to customize def
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `modName` | `string` | `"antigravity-sidebar-toggle"` | Identifier written to patch metadata. |
-| `version` | `string` | `"1.10.2"` | Semantic version of the patch payload. |
-| `features` | `object` | `{ usageLimitPill, voiceLiveButton, changelogMenuItem }` | Per-feature boolean toggles controlling which UI hooks, styles, and flag overrides are active. |
+| `version` | `string` | `"1.10.5"` | Semantic version of the patch payload. |
+| `features` | `object` | `{ usageLimitPill, voiceLiveButton, changelogMenuItem, viewInFileExplorer }` | Per-feature boolean toggles controlling which UI hooks, styles, and flag overrides are active. |
 | `collapsedByDefault` | `boolean` | `true` | Starts the top menu bar and 3-item sidebar navigation section collapsed on first launch. |
 | `shortcutKey` | `string` | `"m"` | Key combined with `Ctrl+Alt` (`Ctrl+Alt+M`) to toggle the menu bar and sidebar navigation section. |
 | `preferencesFileName` | `string` | `"sidebar-toggle-config.json"` | JSON file saved under `%APPDATA%\Antigravity\` to persist collapse state across restarts and updates. |
@@ -149,6 +149,9 @@ When Antigravity Desktop installs an update, the installer replaces `resources/a
 
 | Version | Highlights |
 | :--- | :--- |
+| `1.10.5` | Extended `viewInFileExplorer` (`resolveConversationOpenTarget`) so local `No Project` threads with an existing `~/.gemini/antigravity/brain/<cascadeId>` folder show `View in File Explorer` pointing directly to that thread folder (checked synchronously via `agy-sidebar-toggle:resolve-thread-folder` in `src/payload-main.js`), while explicitly attached local project folders behave identically, Cloud threads connected to a GitHub repository show `Show in GitHub` (`[data-testid="conversation-open-github-menu-item"]` opening via `shell:open-external`), and Cloud threads without a local folder or GitHub repository show neither option. |
+| `1.10.4` | Fixed the `#agy-usage-limit-popover` `Refresh` button not responding to clicks: added `-webkit-app-region: no-drag !important` so clicks above the top header/toolbar band are not intercepted as window drags, kept the popover header and `Refresh` button persistent while only updating `.agy-up-body` so background/hover refreshes never tear out the button mid-click, and routed `Refresh` through `triggerPillQuotaRefresh` with `Refreshing...` / `Updated` state feedback. |
+| `1.10.3` | Enabled `viewInFileExplorer` (`[data-testid="conversation-open-folder-menu-item"]`) in `config.json` so clicking the 3-dot conversation menu restores the `View in File Explorer` item for threads linked to local project folders. |
 | `1.10.2` | Fixed duplicate/misplaced `[data-testid="agy-voice-switch-here-button"]` inside `[data-testid="model-selector-trigger"]` during active streaming in Antigravity `2.32.0`: `findNativeVoiceControlInFooter()` now detects native Voice Agent buttons regardless of `[data-testid="voice-live-pill"]` wrapper, and `findComposerRightActionTarget()` targets the right-hand Send/Stop action cluster and never inserts into the left model selector. |
 | `1.10.1` | Added `formatQuotaPct` so `[data-testid="header-usage-limit-pill"]` and `#agy-usage-limit-popover` display quota percentages with up to two fractional decimal places (such as `97.53%`) whenever `remainingFraction` carries sub-percent precision, while clamping 32-bit float noise and keeping exact integers (`100%`, `0%`) free of `.00`. |
 | `1.10.0` | Updated for Antigravity Desktop `2.32.0` with per-feature `features` toggles in `config.json`. Currently enables only three items: `[data-testid="header-usage-limit-pill"]` (now force-refreshes with ring spin on **left-click** and on **mouse hover** with a 1s cooldown), the bottom composer Antigravity Live / Voice Agent button (`syncVoiceAgentSwitchButtons` + `voice-dock` lift), and the top-left `Antigravity -> Changelog` menu item. All other sidebar collapse, settings move, shortcuts, and curated feature-flag overrides are turned off (with one-time cleanup of legacy `jetski.developer.customFlagOverrides` entries). |

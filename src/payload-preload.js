@@ -95,6 +95,8 @@
   const STYLE_ELEMENT_ID = 'agy-sidebar-toggle-styles';
   const TOOLTIP_ELEMENT_ID = 'agy-sidebar-toggle-tooltip';
   const OPEN_FOLDER_EVENT = 'agy-open-folder-request';
+  const OPEN_EXTERNAL_EVENT = 'agy-open-external-request';
+  const RESOLVE_THREAD_FOLDER_EVENT = 'agy-resolve-thread-folder-request';
 
   // Resolve ipcRenderer and webFrame from either TypeScript's emitted `electron_1` binding or `require('electron')`.
   const electronModule =
@@ -285,6 +287,30 @@
       }
     }
 
+    function triggerOpenExternalIpc(externalUrl) {
+      if (!externalUrl || typeof externalUrl !== 'string' || !/^https:\/\/github\.com\//i.test(externalUrl)) {
+        return;
+      }
+      const now = Date.now();
+      if (externalUrl === lastOpenPath && now - lastOpenTs < 400) {
+        return;
+      }
+      lastOpenTs = now;
+      lastOpenPath = externalUrl;
+
+      if (ipcRenderer) {
+        try {
+          void ipcRenderer.invoke('shell:open-external', externalUrl).catch(() => undefined);
+          return;
+        } catch {}
+      }
+      if (typeof g.open === 'function') {
+        try {
+          g.open(externalUrl, '_blank', 'noopener,noreferrer');
+        } catch {}
+      }
+    }
+
     g.addEventListener(OPEN_FOLDER_EVENT, (event) => {
       let folderPath = event && event.detail && event.detail.folderPath ? event.detail.folderPath : null;
       let cascadeId = event && event.detail && event.detail.cascadeId ? event.detail.cascadeId : null;
@@ -303,25 +329,67 @@
       }
     });
 
+    g.addEventListener(OPEN_EXTERNAL_EVENT, (event) => {
+      let externalUrl = event && event.detail && event.detail.externalUrl ? event.detail.externalUrl : null;
+      if (!externalUrl && g.document && g.document.documentElement) {
+        try {
+          const raw = g.document.documentElement.getAttribute('data-agy-open-external-payload');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            externalUrl = parsed && parsed.externalUrl ? parsed.externalUrl : null;
+          }
+        } catch {}
+      }
+      if (externalUrl) {
+        triggerOpenExternalIpc(externalUrl);
+      }
+    });
+
+    g.addEventListener(RESOLVE_THREAD_FOLDER_EVENT, () => {
+      if (!g.document || !g.document.documentElement) return;
+      g.document.documentElement.removeAttribute('data-agy-thread-folder-result');
+      const cid = g.document.documentElement.getAttribute('data-agy-thread-folder-query') || '';
+      if (!cid || !ipcRenderer || typeof ipcRenderer.sendSync !== 'function') return;
+      try {
+        const resolved = ipcRenderer.sendSync('agy-sidebar-toggle:resolve-thread-folder', cid);
+        if (resolved && typeof resolved === 'string') {
+          g.document.documentElement.setAttribute('data-agy-thread-folder-result', resolved);
+        }
+      } catch {}
+    });
+
     g.addEventListener('message', (event) => {
       const data = event && event.data;
       if (data && data.type === OPEN_FOLDER_EVENT && data.folderPath) {
         triggerOpenFolderIpc(data.folderPath, data.cascadeId || null);
+      } else if (data && data.type === OPEN_EXTERNAL_EVENT && data.externalUrl) {
+        triggerOpenExternalIpc(data.externalUrl);
       }
     });
 
     g.addEventListener(
       'click',
       (event) => {
-        const item =
+        const folderItem =
           event.target && typeof event.target.closest === 'function'
             ? event.target.closest('[data-testid="conversation-open-folder-menu-item"]')
             : null;
-        if (item) {
-          const folderPath = item.getAttribute('data-folder-path');
-          const cascadeId = item.getAttribute('data-cascade-id');
+        if (folderItem) {
+          const folderPath = folderItem.getAttribute('data-folder-path');
+          const cascadeId = folderItem.getAttribute('data-cascade-id');
           if (folderPath) {
             triggerOpenFolderIpc(folderPath, cascadeId);
+          }
+          return;
+        }
+        const githubItem =
+          event.target && typeof event.target.closest === 'function'
+            ? event.target.closest('[data-testid="conversation-open-github-menu-item"]')
+            : null;
+        if (githubItem) {
+          const externalUrl = githubItem.getAttribute('data-external-url');
+          if (externalUrl) {
+            triggerOpenExternalIpc(externalUrl);
           }
         }
       },
@@ -352,6 +420,10 @@
     const hasFeature = (name) => Boolean(FEATURES[name]);
 
     const OPEN_FOLDER_TEST_ID = 'conversation-open-folder-menu-item';
+    const OPEN_GITHUB_TEST_ID = 'conversation-open-github-menu-item';
+    const OPEN_FOLDER_MAIN_EVENT = 'agy-open-folder-request';
+    const OPEN_EXTERNAL_MAIN_EVENT = 'agy-open-external-request';
+    const RESOLVE_THREAD_FOLDER_MAIN_EVENT = 'agy-resolve-thread-folder-request';
     const USAGE_PILL_TEST_ID = 'header-usage-limit-pill';
     const USAGE_POPOVER_ID = 'agy-usage-limit-popover';
     const VOICE_SWITCH_BTN_TEST_ID = 'agy-voice-switch-here-button';
@@ -359,6 +431,10 @@
     const HIDDEN_SEND_ATTR = 'data-agy-hidden-for-voice-switch';
     const FOLDER_OPEN_ICON_PATH =
       'M170-180q-29.15,0-49.58-20.42T100-250V-707.69q0-29.15 21.58-50.73T172.31-780H391.92l80,80H787.69q26.85,0 46.31,17.35T856.54-640H447.38l-80-80H172.31q-5.39,0-8.85,3.46T160-707.69v455.38q0,4.23 2.12,6.92t5.58,4.62L261-552.31H927.31L830.46-229.69q-6.85,22.54-25.65,36.11T763.08-180H170Zm60.54-60H770.77l75.46-252.31H306L230.54-240Zm0,0L306-492.31L230.54-240ZM160-640v-67.69q0-5.39 0-8.85t0-3.46v80Z';
+    const GITHUB_ICON_PATH =
+      'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z';
+
+    const threadBrainFolderCache = new Map();
 
     let cachedReduxStore = null;
     let cachedServices = null;
@@ -375,6 +451,7 @@
     let lastHoverRefreshTs = 0;
     let popoverPinnedOpen = false;
     let popoverHoverTimer = null;
+    let popoverRefreshStatusTimer = null;
 
     function getReactFiber(el) {
       if (!el || typeof el !== 'object') return null;
@@ -562,10 +639,132 @@
     }
 
     /**
-     * Resolves a conversation's `cascadeId` to its local project/workspace folder path on disk.
-     * Returns `null` if the thread is "Outside of Project" without a workspace or is cloud-only.
+     * Synchronously asks the isolated preload + main process whether `~/.gemini/antigravity/brain/<cascadeId>`
+     * exists on disk for a local `No Project` conversation thread.
      */
-    function resolveConversationFolderPath(cascadeId) {
+    function resolveThreadBrainFolderViaBridge(cascadeId) {
+      if (!cascadeId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cascadeId)) {
+        return null;
+      }
+      if (threadBrainFolderCache.has(cascadeId)) {
+        return threadBrainFolderCache.get(cascadeId) || null;
+      }
+      let result = null;
+      try {
+        if (document.documentElement) {
+          document.documentElement.setAttribute('data-agy-thread-folder-query', cascadeId);
+          document.documentElement.removeAttribute('data-agy-thread-folder-result');
+          window.dispatchEvent(new Event(RESOLVE_THREAD_FOLDER_MAIN_EVENT));
+          const raw = document.documentElement.getAttribute('data-agy-thread-folder-result');
+          document.documentElement.removeAttribute('data-agy-thread-folder-query');
+          document.documentElement.removeAttribute('data-agy-thread-folder-result');
+          if (raw && raw.trim()) {
+            result = raw.trim();
+          }
+        }
+      } catch {}
+      if (result) {
+        threadBrainFolderCache.set(cascadeId, result);
+      }
+      return result;
+    }
+
+    /**
+     * Normalizes a GitHub repository URL or `owner/repo` slug (when `allowSlug === true`)
+     * into `https://github.com/owner/repo`.
+     */
+    function normalizeGitHubRepoUrl(raw, allowSlug) {
+      if (!raw) return null;
+      let str = typeof raw === 'string' ? raw.trim() : '';
+      if (!str && typeof raw === 'object') {
+        str = extractRawUri(raw) || '';
+      }
+      if (!str) return null;
+
+      let m = str.match(/^(?:https?:\/\/|ssh:\/\/git@|git:\/\/)?(?:www\.)?github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#].*)?$/i);
+      if (m) {
+        const owner = m[1];
+        const repo = m[2].replace(/\.git$/i, '');
+        if (owner && repo && owner.toLowerCase() !== 'settings' && owner.toLowerCase() !== 'orgs') {
+          return 'https://github.com/' + owner + '/' + repo;
+        }
+      }
+
+      if (allowSlug) {
+        m = str.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/);
+        if (m) {
+          return 'https://github.com/' + m[1] + '/' + m[2].replace(/\.git$/i, '');
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Recursively inspects conversation/project metadata (`summary`, `workspaces`, `remoteResource`)
+     * for a linked GitHub repository URL.
+     */
+    function findGitHubRepoUrlInObject(obj, depth, seen) {
+      if (!obj || depth > 5) return null;
+      if (typeof obj === 'string') {
+        return normalizeGitHubRepoUrl(obj, false);
+      }
+      if (typeof obj !== 'object') return null;
+      const visited = seen || new Set();
+      if (visited.has(obj)) return null;
+      visited.add(obj);
+
+      if (typeof obj.githubRepo === 'string') {
+        const u = normalizeGitHubRepoUrl(obj.githubRepo, true);
+        if (u) return u;
+      }
+      if (typeof obj.github_repo === 'string') {
+        const u = normalizeGitHubRepoUrl(obj.github_repo, true);
+        if (u) return u;
+      }
+
+      const rr =
+        obj.remoteResource ||
+        (obj.type && obj.type.case === 'remoteResource' && obj.type.value) ||
+        null;
+      if (rr && typeof rr === 'object') {
+        const u = normalizeGitHubRepoUrl(rr.url, false);
+        if (u) return u;
+        const rrType = String((rr.type || '') + ' ' + (rr.iconUrl || '')).toLowerCase();
+        if (typeof rr.resourceId === 'string' && rrType.indexOf('github') !== -1) {
+          const slugUrl = normalizeGitHubRepoUrl(rr.resourceId, true);
+          if (slugUrl) return slugUrl;
+        }
+      }
+
+      const directKeys = ['url', 'repoUrl', 'repo_url', 'repositoryUrl', 'repository_url', 'gitRootUri', 'uri'];
+      for (let i = 0; i < directKeys.length; i++) {
+        const val = obj[directKeys[i]];
+        if (typeof val === 'string') {
+          const u = normalizeGitHubRepoUrl(val, false);
+          if (u) return u;
+        }
+      }
+
+      const keys = Object.keys(obj);
+      for (let i = 0; i < keys.length; i++) {
+        const val = obj[keys[i]];
+        if (val && typeof val === 'object') {
+          const found = findGitHubRepoUrlInObject(val, depth + 1, visited);
+          if (found) return found;
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Resolves a conversation's `cascadeId` to an action target for its 3-dot kebab menu:
+     * - Attached local project folder -> `{ kind: 'local', label: 'View in File Explorer', path }`
+     * - Local `No Project` thread with an existing `~/.gemini/antigravity/brain/<cascadeId>` folder ->
+     *   `{ kind: 'local', label: 'View in File Explorer', path }`
+     * - Cloud thread connected to a GitHub repository -> `{ kind: 'github', label: 'Show in GitHub', url }`
+     * - Cloud non-project or Cloud thread without a folder or GitHub repository -> `null`
+     */
+    function resolveConversationOpenTarget(cascadeId) {
       if (!cascadeId) return null;
       ensureCoreContexts();
 
@@ -574,43 +773,6 @@
       const extSummaries = state && state.trajectorySummaries ? state.trajectorySummaries.externalSummaries : null;
       const summary = (summaries && summaries[cascadeId]) || (extSummaries && extSummaries[cascadeId]) || null;
 
-      // Cloud conversations do not live in a local folder on this PC.
-      if (summary && summary.cloud) {
-        return null;
-      }
-
-      // 1. Direct workspaceUris on the conversation's trajectoryMetadata
-      const metaUris = summary && summary.trajectoryMetadata && summary.trajectoryMetadata.workspaceUris;
-      if (Array.isArray(metaUris)) {
-        for (let i = 0; i < metaUris.length; i++) {
-          const p = toLocalFilesystemPath(metaUris[i]);
-          if (p) return p;
-        }
-      }
-
-      // 2. Direct workspaces array on the conversation summary
-      const workspaces = summary && summary.workspaces;
-      if (Array.isArray(workspaces)) {
-        for (let i = 0; i < workspaces.length; i++) {
-          const p = toLocalFilesystemPath(workspaces[i]);
-          if (p) return p;
-        }
-      }
-
-      // 3. Pending/newly created conversation workspace map in Redux
-      const newConvoUris =
-        state &&
-        state.newConvoWorkspace &&
-        state.newConvoWorkspace.workspaceUrisByCascadeId &&
-        state.newConvoWorkspace.workspaceUrisByCascadeId[cascadeId];
-      if (Array.isArray(newConvoUris)) {
-        for (let i = 0; i < newConvoUris.length; i++) {
-          const p = toLocalFilesystemPath(newConvoUris[i]);
-          if (p) return p;
-        }
-      }
-
-      // 4. Project-level folder resolution via projectId
       const projectId =
         (summary && summary.trajectoryMetadata && summary.trajectoryMetadata.projectId) ||
         (state &&
@@ -619,42 +781,111 @@
           state.newConvoWorkspace.projectIdsByCascadeId[cascadeId]) ||
         null;
 
+      let sidebarProj = null;
+      let pmsProject = null;
       if (projectId && projectId !== 'outside-of-project') {
         const sidebarProjects =
           state && state.sidebarProjects && Array.isArray(state.sidebarProjects.projects)
             ? state.sidebarProjects.projects
             : [];
         for (let i = 0; i < sidebarProjects.length; i++) {
-          const proj = sidebarProjects[i];
-          if (proj && proj.id === projectId && Array.isArray(proj.folderUris)) {
-            for (let j = 0; j < proj.folderUris.length; j++) {
-              const p = toLocalFilesystemPath(proj.folderUris[j]);
-              if (p) return p;
-            }
+          if (sidebarProjects[i] && sidebarProjects[i].id === projectId) {
+            sidebarProj = sidebarProjects[i];
+            break;
           }
         }
-
         const pms = cachedServices && cachedServices.core && cachedServices.core.projectManagementService;
         if (pms && typeof pms.getProjectStateProvider === 'function') {
           try {
             const prov = pms.getProjectStateProvider(projectId);
             const projState = prov && typeof prov.getState === 'function' ? prov.getState() : null;
-            const resources =
-              projState &&
-              projState.project &&
-              projState.project.projectResources &&
-              projState.project.projectResources.resources;
-            if (Array.isArray(resources)) {
-              for (let i = 0; i < resources.length; i++) {
-                const p = findLocalUriInResource(resources[i], 0);
-                if (p) return p;
-              }
-            }
+            pmsProject = projState && projState.project ? projState.project : null;
           } catch {}
         }
       }
 
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cascadeId);
+      const isRemoteBackend =
+        pmsProject &&
+        typeof pmsProject.backendType !== 'undefined' &&
+        pmsProject.backendType !== 0 &&
+        pmsProject.backendType !== 1 &&
+        pmsProject.backendType !== 'BACKEND_TYPE_UNSPECIFIED' &&
+        pmsProject.backendType !== 'BACKEND_TYPE_LOCAL';
+
+      const isExplicitCloud =
+        Boolean(summary && (summary.cloud || (summary.trajectoryMetadata && summary.trajectoryMetadata.cloud))) ||
+        Boolean(pmsProject && (pmsProject.cloud || pmsProject.remote)) ||
+        Boolean(sidebarProj && (sidebarProj.cloud || sidebarProj.remote)) ||
+        Boolean(isRemoteBackend);
+
+      let explicitLocalFolder = null;
+      if (!isExplicitCloud) {
+        const metaUris = summary && summary.trajectoryMetadata && summary.trajectoryMetadata.workspaceUris;
+        if (Array.isArray(metaUris)) {
+          for (let i = 0; i < metaUris.length && !explicitLocalFolder; i++) {
+            explicitLocalFolder = toLocalFilesystemPath(metaUris[i]);
+          }
+        }
+        const workspaces = summary && summary.workspaces;
+        if (Array.isArray(workspaces)) {
+          for (let i = 0; i < workspaces.length && !explicitLocalFolder; i++) {
+            explicitLocalFolder = toLocalFilesystemPath(workspaces[i]);
+          }
+        }
+        const newConvoUris =
+          state &&
+          state.newConvoWorkspace &&
+          state.newConvoWorkspace.workspaceUrisByCascadeId &&
+          state.newConvoWorkspace.workspaceUrisByCascadeId[cascadeId];
+        if (Array.isArray(newConvoUris)) {
+          for (let i = 0; i < newConvoUris.length && !explicitLocalFolder; i++) {
+            explicitLocalFolder = toLocalFilesystemPath(newConvoUris[i]);
+          }
+        }
+        if (sidebarProj && Array.isArray(sidebarProj.folderUris)) {
+          for (let i = 0; i < sidebarProj.folderUris.length && !explicitLocalFolder; i++) {
+            explicitLocalFolder = toLocalFilesystemPath(sidebarProj.folderUris[i]);
+          }
+        }
+        const resources =
+          pmsProject && pmsProject.projectResources && pmsProject.projectResources.resources;
+        if (Array.isArray(resources)) {
+          for (let i = 0; i < resources.length && !explicitLocalFolder; i++) {
+            explicitLocalFolder = findLocalUriInResource(resources[i], 0);
+          }
+        }
+      }
+
+      // 1. Local thread with an explicitly attached project/workspace folder stays unchanged.
+      if (!isExplicitCloud && explicitLocalFolder) {
+        return { kind: 'local', label: 'View in File Explorer', path: explicitLocalFolder };
+      }
+
+      // 2. Cloud threads (with or without a project): show `Show in GitHub` only if connected to a GitHub repo.
+      const isCloud = isExplicitCloud || !isUuid;
+      if (isCloud) {
+        const githubUrl =
+          findGitHubRepoUrlInObject(summary, 0) ||
+          findGitHubRepoUrlInObject(sidebarProj, 0) ||
+          findGitHubRepoUrlInObject(pmsProject, 0);
+        if (githubUrl) {
+          return { kind: 'github', label: 'Show in GitHub', url: githubUrl };
+        }
+        return null;
+      }
+
+      // 3. Local `No Project` thread: open `~/.gemini/antigravity/brain/<cascadeId>` when it exists on disk.
+      const brainFolder = resolveThreadBrainFolderViaBridge(cascadeId);
+      if (brainFolder) {
+        return { kind: 'local', label: 'View in File Explorer', path: brainFolder };
+      }
       return null;
+    }
+
+    function resolveConversationFolderPath(cascadeId) {
+      const target = resolveConversationOpenTarget(cascadeId);
+      return target && target.kind === 'local' ? target.path : null;
     }
 
     /**
@@ -677,8 +908,9 @@
     }
 
     /**
-     * Injects `View in File Explorer` into any open 3-dot conversation menu if that thread
-     * is associated with a local folder on disk.
+     * Injects `View in File Explorer` (for attached project folders or existing local `No Project`
+     * thread folders) or `Show in GitHub` (for Cloud threads tied to a GitHub repo) into any open
+     * 3-dot conversation menu.
      */
     function injectOpenInExplorerMenuItem() {
       const anchorItem =
@@ -690,7 +922,11 @@
       }
 
       const menuContainer = anchorItem.parentElement;
-      if (menuContainer.querySelector('[data-testid="' + OPEN_FOLDER_TEST_ID + '"]')) {
+      if (
+        menuContainer.querySelector(
+          '[data-testid="' + OPEN_FOLDER_TEST_ID + '"], [data-testid="' + OPEN_GITHUB_TEST_ID + '"]'
+        )
+      ) {
         return;
       }
       if (menuContainer.getAttribute('data-agy-explorer-checked') === 'true') {
@@ -699,10 +935,10 @@
 
       const info = inspectFiberAncestors(anchorItem);
       const cascadeId = info.cascadeId || lastClickedKebabCascadeId;
-      const folderPath = resolveConversationFolderPath(cascadeId);
+      const target = resolveConversationOpenTarget(cascadeId);
 
       menuContainer.setAttribute('data-agy-explorer-checked', 'true');
-      if (!folderPath) {
+      if (!target) {
         return;
       }
 
@@ -719,10 +955,16 @@
         btn.setAttribute('role', 'menuitem');
         btn.tabIndex = -1;
       }
-      btn.setAttribute('data-testid', OPEN_FOLDER_TEST_ID);
-      btn.setAttribute('data-folder-path', folderPath);
+      const isGitHub = target.kind === 'github';
+      btn.setAttribute('data-testid', isGitHub ? OPEN_GITHUB_TEST_ID : OPEN_FOLDER_TEST_ID);
+      if (isGitHub) {
+        btn.setAttribute('data-external-url', target.url);
+        btn.title = target.url;
+      } else {
+        btn.setAttribute('data-folder-path', target.path);
+        btn.title = target.path;
+      }
       btn.setAttribute('data-cascade-id', cascadeId || '');
-      btn.title = folderPath;
       const baseClasses = (nonDestructiveSample.className || '')
         .replace(/\btext-destructive\b/g, '')
         .replace(/\bfocus:text-destructive\b/g, '')
@@ -731,10 +973,19 @@
         baseClasses +
         ' hover:bg-secondary hover:text-foreground focus:bg-secondary focus:text-foreground data-[highlighted]:bg-secondary data-[highlighted]:text-foreground';
 
+      const iconSvg = isGitHub
+        ? '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" class="text-secondary-foreground shrink-0"><path d="' +
+          GITHUB_ICON_PATH +
+          '"></path></svg>'
+        : '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" class="text-secondary-foreground shrink-0"><path d="' +
+          FOLDER_OPEN_ICON_PATH +
+          '"></path></svg>';
       btn.innerHTML =
-        '<span data-icon="" class="flex shrink-0 items-center justify-center"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" class="text-secondary-foreground shrink-0"><path d="' +
-        FOLDER_OPEN_ICON_PATH +
-        '"></path></svg></span><span class="truncate">View in File Explorer</span>';
+        '<span data-icon="" class="flex shrink-0 items-center justify-center">' +
+        iconSvg +
+        '</span><span class="truncate">' +
+        escapeHtml(target.label) +
+        '</span>';
 
       const highlightMenuItem = () => {
         const siblings = menuContainer.querySelectorAll('[data-highlighted]');
@@ -772,21 +1023,36 @@
         }
       });
 
-      const activateOpenFolder = (e) => {
+      const activateMenuAction = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        try {
-          if (document.documentElement) {
-            document.documentElement.setAttribute(
-              'data-agy-open-folder-payload',
-              JSON.stringify({ folderPath, cascadeId })
-            );
-          }
-        } catch {}
-        window.dispatchEvent(new Event(OPEN_FOLDER_EVENT));
-        try {
-          window.postMessage({ type: OPEN_FOLDER_EVENT, folderPath, cascadeId }, '*');
-        } catch {}
+        if (isGitHub) {
+          try {
+            if (document.documentElement) {
+              document.documentElement.setAttribute(
+                'data-agy-open-external-payload',
+                JSON.stringify({ externalUrl: target.url, cascadeId })
+              );
+            }
+          } catch {}
+          window.dispatchEvent(new Event(OPEN_EXTERNAL_MAIN_EVENT));
+          try {
+            window.postMessage({ type: OPEN_EXTERNAL_MAIN_EVENT, externalUrl: target.url, cascadeId }, '*');
+          } catch {}
+        } else {
+          try {
+            if (document.documentElement) {
+              document.documentElement.setAttribute(
+                'data-agy-open-folder-payload',
+                JSON.stringify({ folderPath: target.path, cascadeId })
+              );
+            }
+          } catch {}
+          window.dispatchEvent(new Event(OPEN_FOLDER_MAIN_EVENT));
+          try {
+            window.postMessage({ type: OPEN_FOLDER_MAIN_EVENT, folderPath: target.path, cascadeId }, '*');
+          } catch {}
+        }
         let closedViaContext = false;
         if (info.menuContext && typeof info.menuContext.setIsOpen === 'function') {
           try {
@@ -806,10 +1072,10 @@
         }
       };
 
-      btn.addEventListener('click', activateOpenFolder);
+      btn.addEventListener('click', activateMenuAction);
       btn.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
-          activateOpenFolder(e);
+          activateMenuAction(e);
         }
       });
 
@@ -1400,14 +1666,56 @@
       );
     }
 
+    function setPopoverRefreshBtnState(state) {
+      const popover = document.getElementById(USAGE_POPOVER_ID);
+      const refreshBtn = popover ? popover.querySelector('[data-action="refresh-quota"]') : null;
+      if (!refreshBtn) return;
+      if (popoverRefreshStatusTimer) {
+        clearTimeout(popoverRefreshStatusTimer);
+        popoverRefreshStatusTimer = null;
+      }
+      if (state === 'refreshing') {
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = 'Refreshing...';
+        refreshBtn.setAttribute('data-refresh-state', 'refreshing');
+      } else if (state === 'updated') {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = 'Updated';
+        refreshBtn.setAttribute('data-refresh-state', 'updated');
+        popoverRefreshStatusTimer = setTimeout(() => {
+          popoverRefreshStatusTimer = null;
+          setPopoverRefreshBtnState('idle');
+        }, 900);
+      } else {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = 'Refresh';
+        refreshBtn.removeAttribute('data-refresh-state');
+      }
+    }
+
     /**
      * Renders or updates the floating Usage Limit breakdown popover.
+     * Keeps the header and `Refresh` button persistent across re-renders so background or
+     * hover quota updates never tear out the button mid-click.
      */
     function renderUsagePopover(anchorBtn) {
       let popover = document.getElementById(USAGE_POPOVER_ID);
       if (!popover) {
         popover = document.createElement('div');
         popover.id = USAGE_POPOVER_ID;
+        popover.style.webkitAppRegion = 'no-drag';
+        popover.innerHTML =
+          '<div class="agy-up-header">' +
+          '<span class="agy-up-title">Usage Limits</span>' +
+          '<button type="button" class="agy-up-refresh" data-action="refresh-quota" title="Refresh usage limits (left-click or hover pill)">Refresh</button>' +
+          '</div>' +
+          '<div class="agy-up-body" data-agy-up-body="true"></div>';
+
+        const persistentRefreshBtn = popover.querySelector('[data-action="refresh-quota"]');
+        if (persistentRefreshBtn) {
+          persistentRefreshBtn.style.webkitAppRegion = 'no-drag';
+        }
+
         popover.addEventListener('mouseenter', () => {
           if (popoverHoverTimer) {
             clearTimeout(popoverHoverTimer);
@@ -1419,15 +1727,38 @@
             scheduleHideUsagePopover();
           }
         });
+        popover.addEventListener('mousedown', (e) => {
+          const refreshEl =
+            e.target && typeof e.target.closest === 'function'
+              ? e.target.closest('[data-action="refresh-quota"]')
+              : null;
+          if (refreshEl) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        });
+        popover.addEventListener('click', (e) => {
+          const refreshEl =
+            e.target && typeof e.target.closest === 'function'
+              ? e.target.closest('[data-action="refresh-quota"]')
+              : null;
+          if (!refreshEl) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (refreshEl.disabled) return;
+          const liveAnchor =
+            (anchorBtn && anchorBtn.isConnected ? anchorBtn : null) ||
+            document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+          triggerPillQuotaRefresh(liveAnchor, true);
+        });
         document.body.appendChild(popover);
       }
 
+      const bodyEl = popover.querySelector('[data-agy-up-body="true"]');
+      if (!bodyEl) return;
+
       const summary = collectUsageSummary();
-      let html =
-        '<div class="agy-up-header">' +
-        '<span class="agy-up-title">Usage Limits</span>' +
-        '<button type="button" class="agy-up-refresh" data-action="refresh-quota" title="Refresh usage limits (left-click or hover pill)">Refresh</button>' +
-        '</div>';
+      let html = '';
 
       if (summary.rows.length > 0) {
         html += '<div class="agy-up-list">';
@@ -1493,22 +1824,7 @@
           '</div>';
       }
 
-      popover.innerHTML = html;
-      const refreshBtn = popover.querySelector('[data-action="refresh-quota"]');
-      if (refreshBtn) {
-        refreshBtn.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          refreshBtn.textContent = 'Refreshing...';
-          fetchQuotaGroups(true).then(() => {
-            const liveAnchor =
-              anchorBtn && anchorBtn.isConnected
-                ? anchorBtn
-                : document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
-            renderUsagePopover(liveAnchor);
-          });
-        });
-      }
+      bodyEl.innerHTML = html;
 
       const resolvedAnchor =
         anchorBtn && anchorBtn.isConnected
@@ -1646,10 +1962,13 @@
      * Forces an immediate live quota fetch (`fetchQuotaGroups(true)`) with a brief spin animation
      * on the pill's SVG progress rings, without toggling or pinning the breakdown popover.
      */
-    function triggerPillQuotaRefresh(anchorBtn) {
+    function triggerPillQuotaRefresh(anchorBtn, fromPopoverBtn) {
       const pills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
       for (let i = 0; i < pills.length; i++) {
         pills[i].setAttribute('data-refreshing', 'true');
+      }
+      if (fromPopoverBtn) {
+        setPopoverRefreshBtnState('refreshing');
       }
       const minSpinDelay = new Promise((resolve) => setTimeout(resolve, 450));
       Promise.all([fetchQuotaGroups(true), minSpinDelay]).finally(() => {
@@ -1662,6 +1981,9 @@
         const popover = document.getElementById(USAGE_POPOVER_ID);
         if (popover && popover.getAttribute('data-visible') === 'true') {
           renderUsagePopover(anchorBtn || currentPills[0] || null);
+        }
+        if (fromPopoverBtn) {
+          setPopoverRefreshBtnState('updated');
         }
       });
     }
@@ -4901,6 +5223,7 @@
       #agy-usage-limit-popover {
         position: fixed;
         z-index: 99998;
+        -webkit-app-region: no-drag !important;
         width: 364px;
         max-width: calc(100vw - 16px);
         opacity: 0;
@@ -4929,6 +5252,7 @@
         padding: 2px 4px 6px 4px;
         border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
         margin-bottom: 6px;
+        -webkit-app-region: no-drag !important;
       }
       #agy-usage-limit-popover .agy-up-title {
         font-weight: 600;
@@ -4938,6 +5262,7 @@
         color: var(--muted-foreground, #a1a1aa);
       }
       #agy-usage-limit-popover .agy-up-refresh {
+        -webkit-app-region: no-drag !important;
         background: transparent;
         border: none;
         color: var(--muted-foreground, #a1a1aa);
@@ -4946,9 +5271,16 @@
         padding: 2px 6px;
         border-radius: 4px;
       }
-      #agy-usage-limit-popover .agy-up-refresh:hover {
+      #agy-usage-limit-popover .agy-up-refresh:hover:not(:disabled) {
         background-color: var(--secondary, rgba(255, 255, 255, 0.08));
         color: var(--foreground, #ffffff);
+      }
+      #agy-usage-limit-popover .agy-up-refresh[data-refresh-state="updated"] {
+        color: #22c55e;
+      }
+      #agy-usage-limit-popover .agy-up-refresh:disabled {
+        opacity: 0.7;
+        cursor: default;
       }
       #agy-usage-limit-popover .agy-up-list {
         display: flex;
