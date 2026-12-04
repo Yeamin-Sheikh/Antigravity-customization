@@ -407,8 +407,8 @@ function compactJsForAsar(rawCode) {
   return out.join('');
 }
 
-const DEFAULT_PRELOAD_SLOT_SIZE = 262144;
-const DEFAULT_MAIN_SLOT_SIZE = 65536;
+const DEFAULT_PRELOAD_SLOT_SIZE = 327680;
+const DEFAULT_MAIN_SLOT_SIZE = 98304;
 
 /**
  * Rebuilds the ASAR archive buffer with modified `dist/preload.js` and `dist/main.js` contents,

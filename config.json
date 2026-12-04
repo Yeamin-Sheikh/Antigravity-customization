@@ -1,6 +1,6 @@
 {
   "modName": "antigravity-sidebar-toggle",
-  "version": "1.10.5",
+  "version": "1.10.27",
   "collapsedByDefault": true,
   "shortcutKey": "m",
   "storageKey": "agy.sidebarNavCollapsed.v1",
@@ -11,21 +11,28 @@
     "usageLimitPill": true,
     "voiceLiveButton": true,
     "changelogMenuItem": true,
-    "sidebarNavCollapse": false,
-    "headerSettings": false,
+    "windowsTitlebarRedesign": true,
+    "swapSearchAndNewConversation": true,
+    "logoMenuNewConversation": false,
+    "sidebarNavCollapse": true,
+    "headerSettings": true,
     "viewInFileExplorer": true,
     "keepFinishedAtTop": false,
     "viewMenuEnhancements": false,
     "zoomAndReloadShortcuts": false,
     "compactSlashCommand": false,
     "inlineAutocomplete": false,
-    "contextUsageIndicator": false,
+    "contextUsageIndicator": true,
     "bottomTerminalDrawer": false,
     "curatedFeatureFlags": false,
     "onyxSidebarPolish": false,
     "inlineCodePills": false,
     "runningEmptyIcon": false,
-    "dayOneUpdaterCohort": false
+    "dayOneUpdaterCohort": false,
+    "automationsLayoutFix": false,
+    "exactScheduleRunNow": true,
+    "conversationForking": true,
+    "performanceMode": false
   },
-  "description": "Modular Electron ASAR UI patch for Google Antigravity Desktop. Currently configured with the top-bar Usage Limit pill (fractional percentages, left-click and hover force-refresh, plus Claude/GPT fallback when Gemini hits 0%), the bottom composer Antigravity Live / Voice Agent button, the Changelog item in the top-left Antigravity menu, and View in File Explorer in thread 3-dot menus enabled; all other sidebar, menu, shortcut, and feature-flag tweaks are toggled off via features in config.json."
+  "description": "Modular Electron ASAR UI patch for Google Antigravity Desktop 2.38.0+. Currently configured with local force-enable for `windows-titlebar-redesign` (`windowsTitlebarRedesign`) so the top-left Antigravity logo dropdown stays active regardless of server-side Mendel rollbacks, top-bar Usage Limit pill, bottom composer Antigravity Live / Voice Agent button, swapped one-click top-header New Conversation button and app logo menu Search (above File, with legacy Antigravity menu fallback) plus Changelog items, View in File Explorer / Show in GitHub in thread 3-dot menus, collapsible sidebar navigation eye toggle (`sidebarNavCollapse`), top-header Settings button (`headerSettings`), live percentage number and Compact context button added to Antigravity 2.38.0's native context window indicator (`contextUsageIndicator`), custom Run Now button for exact_schedule.py sidecars (`exactScheduleRunNow`), and native conversation forking (`conversationForking`)."
 }

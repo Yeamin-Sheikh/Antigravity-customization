@@ -29,12 +29,28 @@
       const f = cfg && cfg.features;
       return f && typeof f === 'object' ? Boolean(f[name]) : true;
     };
+    // When performanceMode is enabled, force Chromium's native prefers-reduced-motion strictly
+    // inside Antigravity Desktop (without changing Windows-wide Animation Effects). This activates
+    // Antigravity's built-in reduced-motion rules: pauses the 60 FPS voice-speaking-glow WebGL loop
+    // while quiet, removes transition delays, disables shimmer/skeleton/dot/FLIP animations, and
+    // switches scrollIntoView to instant scrolling.
+    if (
+      isFeatureEnabled('performanceMode') &&
+      app &&
+      app.commandLine &&
+      typeof app.commandLine.appendSwitch === 'function' &&
+      (!app.isReady || !app.isReady())
+    ) {
+      app.commandLine.appendSwitch('force-prefers-reduced-motion');
+    }
     const CONFIG_FILENAME = runtimeCfg.preferencesFileName || 'sidebar-toggle-config.json';
     const DEFAULT_COLLAPSED = typeof runtimeCfg.collapsedByDefault === 'boolean' ? runtimeCfg.collapsedByDefault : true;
     const GET_CHANNEL = 'agy-sidebar-toggle:get-config';
     const SAVE_CHANNEL = 'agy-sidebar-toggle:save-config';
     const OPEN_FOLDER_CHANNEL = 'agy-sidebar-toggle:open-folder';
     const RESOLVE_THREAD_FOLDER_CHANNEL = 'agy-sidebar-toggle:resolve-thread-folder';
+    const CHECK_EXACT_SCHEDULE_CHANNEL = 'agy-sidebar-toggle:check-exact-schedule-sidecar';
+    const RUN_EXACT_SCHEDULE_NOW_CHANNEL = 'agy-sidebar-toggle:run-exact-schedule-now';
     const RELOAD_WINDOW_CHANNEL = 'agy-sidebar-toggle:reload-window';
     const LIVE_PRELOAD_SYNC_CHANNEL = 'agy-sidebar-toggle:get-live-preload-sync';
 
@@ -491,9 +507,304 @@
     ipcMain.removeHandler(GET_CHANNEL);
     ipcMain.removeHandler(SAVE_CHANNEL);
     ipcMain.removeHandler(OPEN_FOLDER_CHANNEL);
+    ipcMain.removeHandler(CHECK_EXACT_SCHEDULE_CHANNEL);
+    ipcMain.removeHandler(RUN_EXACT_SCHEDULE_NOW_CHANNEL);
     ipcMain.removeHandler(RELOAD_WINDOW_CHANNEL);
     ipcMain.removeAllListeners(LIVE_PRELOAD_SYNC_CHANNEL);
     ipcMain.removeAllListeners(RESOLVE_THREAD_FOLDER_CHANNEL);
+
+    const runningExactSchedules =
+      hookState.runningExactSchedules instanceof Set
+        ? hookState.runningExactSchedules
+        : (hookState.runningExactSchedules = new Set());
+
+    /**
+     * Formats a Date using the local wall-clock timezone offset (e.g. `2026-11-26T13:52:01+06:00`)
+     * to match Antigravity's native `=== sidecar "..." started at ... ===` log timestamps.
+     */
+    function formatLocalIsoOffset(d) {
+      const pad = (n) => String(n).padStart(2, '0');
+      const offsetMin = -d.getTimezoneOffset();
+      const sign = offsetMin >= 0 ? '+' : '-';
+      const absMin = Math.abs(offsetMin);
+      return (
+        `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+        `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` +
+        `${sign}${pad(Math.floor(absMin / 60))}:${pad(absMin % 60)}`
+      );
+    }
+
+    /**
+     * Resolves a user sidecar backed by `exact_schedule.py` by inspecting its `sidecar.json`
+     * under `~/.gemini/config/sidecars/<sidecarId>` (or `~/.gemini/antigravity/sidecars/<sidecarId>`).
+     * Rejects invalid IDs to prevent path traversal.
+     */
+    function resolveExactScheduleSidecar(rawSidecarId) {
+      const sidecarId = typeof rawSidecarId === 'string' ? rawSidecarId.trim() : '';
+      if (!sidecarId || !/^[a-zA-Z0-9._-]+$/.test(sidecarId) || sidecarId === '.' || sidecarId === '..') {
+        return { supported: false };
+      }
+
+      const homeDir = os.homedir();
+      const candidateDirs = [
+        path.join(homeDir, '.gemini', 'config', 'sidecars', sidecarId),
+        path.join(homeDir, '.gemini', 'antigravity', 'sidecars', sidecarId)
+      ];
+
+      for (const sidecarDir of candidateDirs) {
+        const manifestPath = path.join(sidecarDir, 'sidecar.json');
+        if (!withRawDiskFs(() => fs.existsSync(manifestPath))) {
+          continue;
+        }
+        try {
+          const manifest = JSON.parse(withRawDiskFs(() => fs.readFileSync(manifestPath, 'utf8')));
+          if (!manifest || typeof manifest !== 'object') continue;
+          const cmd = typeof manifest.command === 'string' ? manifest.command.trim() : '';
+          const args = Array.isArray(manifest.args) ? manifest.args : [];
+
+          let scriptArg = null;
+          for (const a of args) {
+            if (typeof a === 'string' && /(?:^|[\\/])exact_schedule\.py$/i.test(a.trim())) {
+              scriptArg = a.trim();
+              break;
+            }
+          }
+          if (!scriptArg && /(?:^|[\\/])exact_schedule\.py$/i.test(cmd)) {
+            scriptArg = cmd;
+          }
+          if (!scriptArg) continue;
+
+          const scriptPath = path.isAbsolute(scriptArg)
+            ? path.normalize(scriptArg)
+            : path.resolve(sidecarDir, scriptArg);
+          if (!withRawDiskFs(() => fs.existsSync(scriptPath))) {
+            continue;
+          }
+
+          const pythonExe =
+            cmd && !/(?:^|[\\/])exact_schedule\.py$/i.test(cmd) && withRawDiskFs(() => fs.existsSync(cmd))
+              ? cmd
+              : cmd && !/(?:^|[\\/])exact_schedule\.py$/i.test(cmd)
+                ? cmd
+                : 'python';
+          const sidecarDataBase = path.join(homeDir, '.gemini', 'antigravity', 'sidecar_data', sidecarId);
+          const logPath = path.join(sidecarDataBase, 'logs', 'sidecar.log');
+
+          // Read optional schedule config (`schedule_hours`, `minute`, `utc_offset_hours`) and
+          // latest run timestamp from `exact_schedule_state.json` or `events/*.json` so the
+          // Automations list can display exact Next run / Last run columns alongside the header.
+          let scheduleConfig = null;
+          try {
+            const cfgFile = path.join(sidecarDir, 'config.json');
+            if (withRawDiskFs(() => fs.existsSync(cfgFile))) {
+              const parsedCfg = JSON.parse(withRawDiskFs(() => fs.readFileSync(cfgFile, 'utf8')));
+              if (parsedCfg && Array.isArray(parsedCfg.schedule_hours) && parsedCfg.schedule_hours.length > 0) {
+                scheduleConfig = {
+                  scheduleHours: parsedCfg.schedule_hours
+                    .map((h) => Number(h))
+                    .filter((h) => Number.isInteger(h) && h >= 0 && h <= 23),
+                  minute: Number.isInteger(Number(parsedCfg.minute)) ? Number(parsedCfg.minute) : 0,
+                  second: Number.isInteger(Number(parsedCfg.second)) ? Number(parsedCfg.second) : 0,
+                  utcOffsetHours: Number.isFinite(Number(parsedCfg.utc_offset_hours))
+                    ? Number(parsedCfg.utc_offset_hours)
+                    : 0,
+                  timezoneName: typeof parsedCfg.timezone_name === 'string' ? parsedCfg.timezone_name : ''
+                };
+              }
+            }
+          } catch {}
+
+          let lastRunMs = null;
+          try {
+            const stateFile = path.join(sidecarDataBase, 'data', 'exact_schedule_state.json');
+            if (withRawDiskFs(() => fs.existsSync(stateFile))) {
+              const stObj = JSON.parse(withRawDiskFs(() => fs.readFileSync(stateFile, 'utf8')));
+              if (stObj && typeof stObj.last_fired_at === 'string') {
+                const ms = Date.parse(stObj.last_fired_at);
+                if (Number.isFinite(ms)) lastRunMs = ms;
+              }
+            }
+          } catch {}
+          try {
+            const eventsDir = path.join(sidecarDataBase, 'events');
+            if (withRawDiskFs(() => fs.existsSync(eventsDir))) {
+              const evFiles = withRawDiskFs(() => fs.readdirSync(eventsDir))
+                .filter((f) => f.endsWith('.json'))
+                .sort();
+              if (evFiles.length > 0) {
+                const newest = evFiles[evFiles.length - 1];
+                const rawEv = JSON.parse(withRawDiskFs(() => fs.readFileSync(path.join(eventsDir, newest), 'utf8')));
+                const evMs = Number(rawEv && rawEv.timestampMs);
+                if (Number.isFinite(evMs) && (!lastRunMs || evMs > lastRunMs)) {
+                  lastRunMs = evMs;
+                }
+              }
+            }
+          } catch {}
+
+          return {
+            supported: true,
+            sidecarId,
+            sidecarDir,
+            pythonExe,
+            scriptPath,
+            logPath,
+            scheduleConfig,
+            lastRunMs,
+            displayName: typeof manifest.display_name === 'string' && manifest.display_name.trim()
+              ? manifest.display_name.trim()
+              : sidecarId
+          };
+        } catch {}
+      }
+
+      return { supported: false };
+    }
+
+    /**
+     * Appends output lines to the sidecar's live `sidecar.log` so Antigravity's `Task Logs`
+     * viewer (`View Logs`) displays every manual Run Now invocation and its stdout/stderr.
+     */
+    function appendSidecarLog(logPath, lines) {
+      if (!logPath || !Array.isArray(lines) || lines.length === 0) return;
+      try {
+        withRawDiskFs(() => {
+          fs.mkdirSync(path.dirname(logPath), { recursive: true });
+          const text = lines.join('\n').replace(/\r?\n/g, '\n') + '\n';
+          fs.appendFileSync(logPath, text, 'utf8');
+        });
+      } catch (err) {
+        console.error('[agy-sidebar-toggle] Failed to append sidecar log:', err);
+      }
+    }
+
+    ipcMain.handle(CHECK_EXACT_SCHEDULE_CHANNEL, (_event, payload) => {
+      if (!isFeatureEnabled('exactScheduleRunNow')) {
+        return { ok: true, supported: false };
+      }
+      const sidecarId = typeof payload === 'string' ? payload : payload && payload.sidecarId;
+      const info = resolveExactScheduleSidecar(sidecarId);
+      return {
+        ok: true,
+        supported: Boolean(info.supported),
+        displayName: info.displayName || null,
+        scriptPath: info.scriptPath || null,
+        scheduleConfig: info.scheduleConfig || null,
+        lastRunMs: typeof info.lastRunMs === 'number' ? info.lastRunMs : null
+      };
+    });
+
+    ipcMain.handle(RUN_EXACT_SCHEDULE_NOW_CHANNEL, async (_event, payload) => {
+      if (!isFeatureEnabled('exactScheduleRunNow')) {
+        return { ok: false, error: 'exactScheduleRunNow feature is disabled' };
+      }
+      const sidecarId = typeof payload === 'string' ? payload : payload && payload.sidecarId;
+      const info = resolveExactScheduleSidecar(sidecarId);
+      if (!info.supported) {
+        return { ok: false, error: 'Sidecar is not configured with exact_schedule.py' };
+      }
+      if (runningExactSchedules.has(info.sidecarId)) {
+        return { ok: false, error: 'Run Now is already in progress for this schedule' };
+      }
+
+      runningExactSchedules.add(info.sidecarId);
+      const startedAt = formatLocalIsoOffset(new Date());
+      const spawnArgs = ['-u', info.scriptPath, '--trigger-now'];
+      const cmdSummary = `"${info.pythonExe}" -u "${info.scriptPath}" --trigger-now`;
+
+      return new Promise((resolve) => {
+        let settled = false;
+        let stdoutBuf = '';
+        let stderrBuf = '';
+        let timeoutHandle = null;
+
+        const finish = (result) => {
+          if (settled) return;
+          settled = true;
+          if (timeoutHandle) {
+            clearTimeout(timeoutHandle);
+            timeoutHandle = null;
+          }
+          runningExactSchedules.delete(info.sidecarId);
+
+          const logLines = [
+            `=== manual Run Now triggered via UI at ${startedAt} ===`,
+            `[exact-schedule:run-now] Executing: ${cmdSummary}`
+          ];
+          const cleanOut = stdoutBuf.trim();
+          const cleanErr = stderrBuf.trim();
+          if (cleanOut) {
+            logLines.push(cleanOut);
+          }
+          if (cleanErr) {
+            for (const line of cleanErr.split(/\r?\n/)) {
+              logLines.push(`[exact-schedule:stderr] ${line}`);
+            }
+          }
+          if (!result.ok) {
+            logLines.push(
+              `[exact-schedule:run-now] Failed (exit=${result.exitCode ?? 'error'}): ${result.error || 'Unknown error'}`
+            );
+          }
+          appendSidecarLog(info.logPath, logLines);
+          resolve({
+            ...result,
+            stdout: cleanOut,
+            stderr: cleanErr,
+            logPath: info.logPath
+          });
+        };
+
+        try {
+          const { spawn } = require('child_process');
+          const child = spawn(info.pythonExe, spawnArgs, {
+            cwd: info.sidecarDir,
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe']
+          });
+
+          if (child.stdout) {
+            child.stdout.on('data', (chunk) => {
+              stdoutBuf += chunk.toString('utf8');
+            });
+          }
+          if (child.stderr) {
+            child.stderr.on('data', (chunk) => {
+              stderrBuf += chunk.toString('utf8');
+            });
+          }
+
+          timeoutHandle = setTimeout(() => {
+            try {
+              child.kill();
+            } catch {}
+            finish({ ok: false, exitCode: -1, error: 'Timed out after 25s waiting for exact_schedule.py --trigger-now' });
+          }, 25000);
+
+          child.on('error', (err) => {
+            finish({
+              ok: false,
+              exitCode: -1,
+              error: String(err && err.message ? err.message : err)
+            });
+          });
+
+          child.on('close', (code) => {
+            finish({
+              ok: code === 0,
+              exitCode: typeof code === 'number' ? code : -1,
+              error: code === 0 ? null : stderrBuf.trim() || `Exited with code ${code}`
+            });
+          });
+        } catch (err) {
+          finish({
+            ok: false,
+            exitCode: -1,
+            error: String(err && err.message ? err.message : err)
+          });
+        }
+      });
+    });
 
     ipcMain.on(LIVE_PRELOAD_SYNC_CHANNEL, (event) => {
       event.returnValue = loadFreshLivePreloadBundle();

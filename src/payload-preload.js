@@ -54,6 +54,9 @@
     usageLimitPill: true,
     voiceLiveButton: true,
     changelogMenuItem: true,
+    windowsTitlebarRedesign: true,
+    swapSearchAndNewConversation: true,
+    logoMenuNewConversation: false,
     sidebarNavCollapse: true,
     headerSettings: true,
     viewInFileExplorer: true,
@@ -68,7 +71,11 @@
     onyxSidebarPolish: true,
     inlineCodePills: true,
     runningEmptyIcon: true,
-    dayOneUpdaterCohort: true
+    dayOneUpdaterCohort: true,
+    automationsLayoutFix: false,
+    exactScheduleRunNow: true,
+    conversationForking: true,
+    performanceMode: false
   };
   const FEATURES = Object.assign(
     {},
@@ -84,14 +91,27 @@
 
   const NATIVE_STORAGE_KEY = 'sidebarNavCollapsed';
   const ATTR_COLLAPSED = 'data-agy-nav-collapsed';
+  // Tagged on `<html>` when Antigravity's `windows-titlebar-redesign` (`app-logo-menu-trigger`)
+  // is active so legacy 30px/35px top-bar hiding and manual 138px right-padding overrides stay out of the way.
+  const ATTR_LOGO_MENU = 'data-agy-logo-menu';
   const ATTR_NAV_BLOCK = 'data-agy-sidebar-nav-block';
   const ATTR_TOPBAR_WRAPPER = 'data-agy-topbar-wrapper';
   const ATTR_SETTINGS_FOOTER = 'data-agy-settings-footer';
   const ATTR_CHANGELOG_OPTION = 'data-agy-changelog-option';
+  const ATTR_NEW_CONVO_OPTION = 'data-agy-new-convo-option';
+  const ATTR_SEARCH_OPTION = 'data-agy-search-option';
 
   const TOGGLE_TEST_ID = 'sidebar-nav-collapse-toggle';
+  const HEADER_NEW_CONVO_TEST_ID = 'header-new-conversation-button';
   const HEADER_SETTINGS_TEST_ID = 'header-settings-button';
+  const LOGO_MENU_NEW_CONVO_TEST_ID = 'app-logo-menu-new-conversation';
+  const LOGO_MENU_SEARCH_TEST_ID = 'app-logo-menu-search';
   const LEGACY_TOPBAR_TEST_ID = 'title-menubar-collapse-toggle';
+  const EXACT_RUN_NOW_DETAIL_TEST_ID = 'agy-sidecar-detail-run-now';
+  const EXACT_RUN_NOW_ROW_TEST_ID = 'agy-automation-run-now';
+  const EXACT_RUN_NOW_MENU_TEST_ID = 'agy-sidecar-action-run-now';
+  const CHECK_EXACT_SCHEDULE_CHANNEL = 'agy-sidebar-toggle:check-exact-schedule-sidecar';
+  const RUN_EXACT_SCHEDULE_NOW_CHANNEL = 'agy-sidebar-toggle:run-exact-schedule-now';
   const STYLE_ELEMENT_ID = 'agy-sidebar-toggle-styles';
   const TOOLTIP_ELEMENT_ID = 'agy-sidebar-toggle-tooltip';
   const OPEN_FOLDER_EVENT = 'agy-open-folder-request';
@@ -439,6 +459,17 @@
     let cachedReduxStore = null;
     let cachedServices = null;
     let cachedSettingsProvider = null;
+    let cachedTrajectoriesContext = null;
+    let cachedAgentService = null;
+    let cachedOptimisticTrajectory = null;
+    let cachedFeatureManager = null;
+    let cachedFeatureProviderFiber = null;
+    let conversationForkPatched = false;
+    let conversationForkProviderBumped = false;
+    let lastBumpedForkFeatureManager = null;
+    let titlebarRedesignPatched = false;
+    let titlebarRedesignProviderBumped = false;
+    let lastBumpedTitlebarFeatureManager = null;
     let reduxStoreSubscribed = false;
     let isSyncingConversationOrder = false;
     let lastProcessedSummariesRef = null;
@@ -446,9 +477,14 @@
     let lastClickedKebabCascadeId = null;
     let quotaGroupsCache = null;
     let quotaFetchInFlight = null;
+    let quotaFetchInFlightIsForced = false;
+    let quotaFetchSeq = 0;
+    let quotaAppliedSeq = 0;
     let lastQuotaFetchTs = 0;
     let lastExpiredQuotaRefreshTs = 0;
     let lastHoverRefreshTs = 0;
+    let lastUsageUiSyncTs = 0;
+    let lastObservedModelTriggerText = '';
     let popoverPinnedOpen = false;
     let popoverHoverTimer = null;
     let popoverRefreshStatusTimer = null;
@@ -523,9 +559,87 @@
           if (!menuContext && props.value && typeof props.value === 'object' && typeof props.value.setIsOpen === 'function') {
             menuContext = props.value;
           }
+          if (
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.getAgentStates === 'function' &&
+            typeof props.value.peek === 'function' &&
+            typeof props.value.listen === 'function'
+          ) {
+            cachedTrajectoriesContext = props.value;
+          }
+          if (
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.appendOptimisticUserMessage === 'function'
+          ) {
+            cachedOptimisticTrajectory = props.value;
+          }
+          if (
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.sendUserCascadeMessage === 'function'
+          ) {
+            ensureAgentServiceCompactWrapped(props.value);
+          }
+          if (
+            props.value &&
+            typeof props.value === 'object' &&
+            props.value.config &&
+            props.value.getCache instanceof Map &&
+            typeof props.value.get === 'function'
+          ) {
+            if (props.value !== cachedFeatureManager) {
+              cachedFeatureManager = props.value;
+              conversationForkPatched = false;
+              titlebarRedesignPatched = false;
+            }
+          }
+          if (
+            props.featureManagerV2 &&
+            typeof props.featureManagerV2 === 'object' &&
+            'userCohort' in props
+          ) {
+            cachedFeatureProviderFiber = fiber;
+          }
+          if (
+            hasFeature('contextUsageIndicator') &&
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.getAppVariant === 'function' &&
+            'contextUsageIndicator' in props.value &&
+            !props.value.contextUsageIndicator
+          ) {
+            const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
+            const storedVal =
+              storageSvc && typeof storageSvc.get === 'function'
+                ? storageSvc.get('contextUsageIndicatorEnabled')
+                : undefined;
+            if (storedVal !== 'false' && storedVal !== false) {
+              props.value.contextUsageIndicator = { enabled: true };
+            }
+          }
         }
         fiber = fiber.return;
       }
+
+      try {
+        const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
+        if (
+          storageSvc &&
+          window.localStorage &&
+          window.localStorage.getItem('agy.contextIndicatorEnabled.pendingMainSync.v1') === 'true'
+        ) {
+          window.localStorage.removeItem('agy.contextIndicatorEnabled.pendingMainSync.v1');
+          if (typeof storageSvc.store === 'function') {
+            storageSvc.store('contextUsageIndicatorEnabled', 'true');
+            const rawFlags = window.localStorage.getItem('jetski.developer.customFlagOverrides');
+            if (rawFlags) {
+              storageSvc.store('jetski.developer.customFlagOverrides', rawFlags);
+            }
+          }
+        }
+      } catch {}
 
       return {
         cascadeId,
@@ -540,7 +654,12 @@
      * Ensures `cachedReduxStore` and `cachedServices` are populated by inspecting mounted elements.
      */
     function ensureCoreContexts() {
-      if (cachedReduxStore && cachedServices && cachedSettingsProvider) {
+      if (
+        cachedReduxStore &&
+        cachedServices &&
+        cachedSettingsProvider &&
+        (!hasFeature('contextUsageIndicator') || cachedTrajectoriesContext)
+      ) {
         return;
       }
       const probeSelectors = [
@@ -556,7 +675,12 @@
         const el = document.querySelector(probeSelectors[i]);
         if (el) {
           inspectFiberAncestors(el);
-          if (cachedReduxStore && cachedServices && cachedSettingsProvider) {
+          if (
+            cachedReduxStore &&
+            cachedServices &&
+            cachedSettingsProvider &&
+            (!hasFeature('contextUsageIndicator') || cachedTrajectoriesContext)
+          ) {
             return;
           }
         }
@@ -889,9 +1013,10 @@
     }
 
     /**
-     * Tracks the `cascadeId` of whichever conversation 3-dot kebab button was most recently clicked.
+     * Tracks the `cascadeId` of whichever conversation 3-dot kebab button was most recently clicked,
+     * and ensures native conversation forking is active before the 3-dot menu renders.
      */
-    if (hasFeature('viewInFileExplorer')) {
+    if (hasFeature('viewInFileExplorer') || hasFeature('conversationForking')) {
       document.addEventListener(
         'pointerdown',
         (e) => {
@@ -900,6 +1025,19 @@
             const info = inspectFiberAncestors(kebab);
             if (info.cascadeId) {
               lastClickedKebabCascadeId = info.cascadeId;
+            }
+            if (hasFeature('conversationForking')) {
+              try {
+                enableNativeConversationForking(kebab);
+              } catch {}
+            }
+            if (hasFeature('viewInFileExplorer')) {
+              // Trigger menu injection promptly after pointerdown rather than waiting for the throttled observer.
+              setTimeout(() => {
+                try {
+                  injectOpenInExplorerMenuItem();
+                } catch {}
+              }, 30);
             }
           }
         },
@@ -1170,11 +1308,12 @@
      */
     function fetchQuotaGroups(forceRefresh) {
       ensureCoreContexts();
+      const forced = Boolean(forceRefresh);
       const now = Date.now();
-      if (!forceRefresh && quotaGroupsCache && now - lastQuotaFetchTs < 45000) {
+      if (!forced && quotaGroupsCache && now - lastQuotaFetchTs < 45000) {
         return Promise.resolve(quotaGroupsCache);
       }
-      if (quotaFetchInFlight && !forceRefresh) {
+      if (quotaFetchInFlight && (!forced || quotaFetchInFlightIsForced)) {
         return quotaFetchInFlight;
       }
 
@@ -1183,23 +1322,38 @@
         return Promise.resolve(quotaGroupsCache || []);
       }
 
+      const seq = ++quotaFetchSeq;
       lastQuotaFetchTs = now;
+      quotaFetchInFlightIsForced = forced;
+      // Antigravity 2.33.0's `cloudCodeService.retrieveUserQuotaSummary(forceRefresh)` takes a single
+      // boolean argument (`length === 1`). Passing `(undefined, forced)` dropped `forceRefresh` to
+      // `false`; keep 2-arg compatibility only if a legacy wrapper explicitly expects 2 parameters.
+      const invokeQuota = () =>
+        ccs.retrieveUserQuotaSummary.length >= 2
+          ? ccs.retrieveUserQuotaSummary(undefined, forced)
+          : ccs.retrieveUserQuotaSummary(forced);
       const requestPromise = Promise.resolve()
-        .then(() => ccs.retrieveUserQuotaSummary(undefined, Boolean(forceRefresh)))
+        .then(invokeQuota)
         .then((res) => {
           const groups = (res && res.response && Array.isArray(res.response.groups) ? res.response.groups : []).filter(
             (gItem) => gItem && Array.isArray(gItem.buckets) && gItem.buckets.length > 0
           );
-          quotaGroupsCache = groups;
+          if (seq >= quotaAppliedSeq) {
+            quotaAppliedSeq = seq;
+            quotaGroupsCache = groups;
+            lastQuotaFetchTs = Date.now();
+          }
           if (quotaFetchInFlight === requestPromise) {
             quotaFetchInFlight = null;
+            quotaFetchInFlightIsForced = false;
           }
           updateUsageLimitPillUI();
-          return groups;
+          return quotaGroupsCache || groups;
         })
         .catch(() => {
           if (quotaFetchInFlight === requestPromise) {
             quotaFetchInFlight = null;
+            quotaFetchInFlightIsForced = false;
           }
           return quotaGroupsCache || [];
         });
@@ -1218,15 +1372,15 @@
     }
 
     /**
-     * Checks whether a group/bucket/model name belongs to Gemini (including Carbon / Argon codenames)
-     * vs Claude/other models.
+     * Checks whether a group/bucket/model name belongs to Gemini (including Carbon / Argon / Hydrogen /
+     * Neon / Orchestrator codenames) vs Claude/other models.
      */
     function isGeminiText(str) {
       if (!str) return false;
       const s = String(str).toLowerCase();
       return (
         s.indexOf('gemini') !== -1 ||
-        /\b(carbon|argon|m417|m418|m419|m427|m437|m438|m670)\b/.test(s)
+        /\b(carbon|argon|hydrogen|neon|helium|lithium|orchestrator|m417|m418|m419|m427|m437|m438|m670)\b/.test(s)
       );
     }
 
@@ -1234,7 +1388,10 @@
       if (!str) return null;
       const s = String(str).toLowerCase();
       if (/\b(carbon|m427|m437|m438|m670)\b/.test(s)) return 'carbon';
+      if (/\b(hydrogen)\b/.test(s)) return 'hydrogen';
+      if (/\b(neon)\b/.test(s)) return 'neon';
       if (/\b(argon|m417|m418|m419)\b/.test(s)) return 'argon';
+      if (/\b(orchestrator)\b/.test(s)) return 'orchestrator';
       if (s.indexOf('flash') !== -1) return 'flash';
       if (s.indexOf('pro') !== -1) return 'pro';
       return null;
@@ -1387,7 +1544,12 @@
             const matchesPreferredTier =
               isExplicitGemini &&
               (bucketTier === selectedGeminiTier ||
-                (bucketTier === 'pro' && (selectedGeminiTier === 'carbon' || selectedGeminiTier === 'argon')) ||
+                (bucketTier === 'pro' &&
+                  (selectedGeminiTier === 'carbon' ||
+                    selectedGeminiTier === 'argon' ||
+                    selectedGeminiTier === 'hydrogen' ||
+                    selectedGeminiTier === 'neon' ||
+                    selectedGeminiTier === 'orchestrator')) ||
                 bucketTier === null);
 
             const isExactSubTierMatch = isExplicitGemini && bucketTier === selectedGeminiTier;
@@ -1400,6 +1562,7 @@
 
             rows.push({
               title,
+              groupIndex: i,
               fraction: frac,
               resetDate: rDate,
               isWeekly: isWeeklyBucket,
@@ -1537,10 +1700,10 @@
       }
 
       // Gemini exhausted -> swap the pill to the third-party bucket.
-      // Gemini counts as exhausted when EITHER its 5h or weekly window shows 0% (rounded), because
-      // either one blocks Gemini models. The swap undoes itself on the next refresh after Gemini
-      // resets, since the expired-bucket auto-refresh above re-fetches quota at reset time.
-      const isEmpty = (f) => typeof f === 'number' && Math.round(f * 100) <= 0;
+      // Gemini counts as exhausted when EITHER its 5h or weekly window reaches 0% at the same
+      // two-decimal precision used by `formatQuotaPct` (`basisPoints <= 0`), so a remaining 0.40%
+      // does not prematurely swap away from Gemini.
+      const isEmpty = (f) => typeof f === 'number' && Math.round(Math.max(0, f) * 10000) <= 0;
       const geminiExhausted = isEmpty(primaryFraction) || isEmpty(weeklyFraction);
       let showingThirdParty = false;
       let thirdPartyGroup = '';
@@ -1560,11 +1723,17 @@
         weeklyLabel = tpWeekly ? tpWeekly.label : thirdPartyGroup;
       }
 
-      // Order Gemini rows before non-Gemini rows, and within each group order 5h limits before Weekly limits
-      // so the popover matches the top-bar pill's left-to-right `5h | Weekly` layout.
+      // Order Gemini groups before non-Gemini groups, preserve API group pairing when multiple
+      // Gemini groups exist, and within each group order 5h limits before Weekly limits to match
+      // the top-bar pill's left-to-right `5h | Weekly` layout.
       rows.sort((a, b) => {
         if (Boolean(a.isExplicitGemini) !== Boolean(b.isExplicitGemini)) {
           return a.isExplicitGemini ? -1 : 1;
+        }
+        const ga = typeof a.groupIndex === 'number' ? a.groupIndex : 0;
+        const gb = typeof b.groupIndex === 'number' ? b.groupIndex : 0;
+        if (ga !== gb) {
+          return ga - gb;
         }
         if (Boolean(a.isWeekly) !== Boolean(b.isWeekly)) {
           return a.isWeekly ? 1 : -1;
@@ -1863,6 +2032,12 @@
       const pills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
       if (pills.length === 0) return;
 
+      lastUsageUiSyncTs = Date.now();
+      const triggers = document.querySelectorAll('[data-testid="model-selector-trigger"]');
+      const activeTrigger = triggers.length > 0 ? triggers[triggers.length - 1] : null;
+      lastObservedModelTriggerText =
+        activeTrigger && activeTrigger.textContent ? activeTrigger.textContent.trim() : '';
+
       const summary = collectUsageSummary();
       const hasPrimary = typeof summary.primaryFraction === 'number';
       const hasWeekly = typeof summary.weeklyFraction === 'number';
@@ -2043,6 +2218,22 @@
     }
 
     /**
+     * Avoids walking React fibers on every DOM mutation tick when the Usage Limit pill
+     * is already mounted in place and neither its selected model nor the 15s freshness
+     * window has changed.
+     */
+    function shouldRefreshUsagePillUI(pill, didMountOrMove) {
+      if (didMountOrMove || !pill || pill.childElementCount === 0) return true;
+      const now = Date.now();
+      if (now - lastUsageUiSyncTs >= 15000) return true;
+      const triggers = document.querySelectorAll('[data-testid="model-selector-trigger"]');
+      const activeTrigger = triggers.length > 0 ? triggers[triggers.length - 1] : null;
+      const triggerText = activeTrigger && activeTrigger.textContent ? activeTrigger.textContent.trim() : '';
+      if (triggerText !== lastObservedModelTriggerText) return true;
+      return false;
+    }
+
+    /**
      * Mounts a single always-on Usage Limit pill:
      * - When the 35px top menu bar (`[data-testid="title-menu-bar"]`) is visible
      *   (`data-agy-nav-collapsed !== "true"`), mounts the pill at the right end of
@@ -2052,21 +2243,54 @@
      *   (never duplicating across multiple split panes), or falls back to the top-right floating cluster.
      */
     function mountUsageLimitPill() {
+      const hasLogoMenu =
+        document.documentElement.getAttribute('data-agy-logo-menu') === 'true' ||
+        Boolean(document.querySelector('[data-testid="app-logo-menu-trigger"]'));
       const isTopBarCollapsed =
         hasFeature('sidebarNavCollapse') &&
         document.documentElement.getAttribute('data-agy-nav-collapsed') === 'true';
-      const candidateMenuBar = !isTopBarCollapsed ? document.querySelector('[data-testid="title-menu-bar"]') : null;
+
+      // Under windows-titlebar-redesign (hasLogoMenu), the legacy 30px/35px title-menu-bar is gone,
+      // so the pill always lives in pane-titlebar-toolbar regardless of sidebar collapse state.
+      if (isTopBarCollapsed || hasLogoMenu) {
+        const fastToolbars = document.querySelectorAll('[data-testid="pane-titlebar-toolbar"] > div.flex.items-center');
+        if (fastToolbars.length === 1) {
+          const singleContainer = fastToolbars[0];
+          const existingPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+          if (
+            existingPills.length === 1 &&
+            existingPills[0].parentElement === singleContainer &&
+            singleContainer.firstElementChild === existingPills[0]
+          ) {
+            if (!quotaGroupsCache && !quotaFetchInFlight) {
+              fetchQuotaGroups(false);
+            }
+            if (shouldRefreshUsagePillUI(existingPills[0], false)) {
+              updateUsageLimitPillUI();
+            }
+            return;
+          }
+        }
+      }
+
+      const candidateMenuBar =
+        !isTopBarCollapsed && !hasLogoMenu ? document.querySelector('[data-testid="title-menu-bar"]') : null;
       const menuBar =
         candidateMenuBar && getComputedStyle(candidateMenuBar).display !== 'none' ? candidateMenuBar : null;
 
       if (menuBar) {
+        let didMountOrMove = false;
         let pill =
           menuBar.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
           document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
         if (!pill) {
           pill = createUsageLimitPill();
+          didMountOrMove = true;
         }
-        const targetMarginRight = 'max(138px, calc(100vw - env(titlebar-area-width, 100vw)))';
+        const hasLegacyReserve = Boolean(document.querySelector('[data-testid="legacy-window-controls-reserve"]'));
+        const targetMarginRight = hasLegacyReserve
+          ? '6px'
+          : 'max(138px, calc(100vw - env(titlebar-area-width, 100vw)))';
         if (pill.style.marginLeft !== 'auto') {
           pill.style.marginLeft = 'auto';
         }
@@ -2075,6 +2299,7 @@
         }
         if (pill.parentElement !== menuBar || menuBar.lastElementChild !== pill) {
           menuBar.appendChild(pill);
+          didMountOrMove = true;
         }
         const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
         for (let i = 0; i < allPills.length; i++) {
@@ -2085,7 +2310,9 @@
         if (!quotaGroupsCache && !quotaFetchInFlight) {
           fetchQuotaGroups(false);
         }
-        updateUsageLimitPillUI();
+        if (shouldRefreshUsagePillUI(pill, didMountOrMove)) {
+          updateUsageLimitPillUI();
+        }
         return;
       }
 
@@ -2131,11 +2358,13 @@
           }
         }
 
+        let didMountOrMove = false;
         let pill =
           targetContainer.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
           document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
         if (!pill) {
           pill = createUsageLimitPill();
+          didMountOrMove = true;
         }
         if (pill.style.marginLeft) {
           pill.style.marginLeft = '';
@@ -2145,6 +2374,7 @@
         }
         if (pill.parentElement !== targetContainer || targetContainer.firstElementChild !== pill) {
           targetContainer.insertBefore(pill, targetContainer.firstChild);
+          didMountOrMove = true;
         }
         const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
         for (let i = 0; i < allPills.length; i++) {
@@ -2155,18 +2385,22 @@
         if (!quotaGroupsCache && !quotaFetchInFlight) {
           fetchQuotaGroups(false);
         }
-        updateUsageLimitPillUI();
+        if (shouldRefreshUsagePillUI(pill, didMountOrMove)) {
+          updateUsageLimitPillUI();
+        }
         return;
       }
 
       // Fallback when no pane-titlebar-toolbar is mounted in the DOM
       const rightCluster = document.querySelector('.agy-shell > div.flex-1 > div.absolute.right-0.z-50 > div');
       if (rightCluster) {
+        let didMountOrMove = false;
         let pill =
           rightCluster.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
           document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
         if (!pill) {
           pill = createUsageLimitPill();
+          didMountOrMove = true;
         }
         if (pill.style.marginLeft) {
           pill.style.marginLeft = '';
@@ -2176,6 +2410,7 @@
         }
         if (pill.parentElement !== rightCluster || rightCluster.firstElementChild !== pill) {
           rightCluster.insertBefore(pill, rightCluster.firstChild);
+          didMountOrMove = true;
         }
         const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
         for (let i = 0; i < allPills.length; i++) {
@@ -2186,7 +2421,9 @@
         if (!quotaGroupsCache && !quotaFetchInFlight) {
           fetchQuotaGroups(false);
         }
-        updateUsageLimitPillUI();
+        if (shouldRefreshUsagePillUI(pill, didMountOrMove)) {
+          updateUsageLimitPillUI();
+        }
       }
     }
 
@@ -2225,21 +2462,47 @@
     }
 
     /**
+     * Distinguishes Antigravity's primary Cascade conversation composer footer from the
+     * secondary chat/feed/aux-pane `.agy-composer-footer` introduced in Antigravity 2.36.0
+     * (`chat-composer-send-wrapper`, `aux-pane-floating-composer`, `feeds-view`) so Voice Agent
+     * and Context Usage controls only mount inside genuine conversation composers.
+     */
+    function isPrimaryConversationComposerFooter(el) {
+      if (!el || !el.classList || !el.classList.contains('agy-composer-footer')) return false;
+      if (el.querySelector && el.querySelector('[data-testid="chat-composer-send-wrapper"]')) return false;
+      if (el.closest && el.closest('[data-testid="aux-pane-floating-composer"], [data-testid="feeds-view"]')) return false;
+      return true;
+    }
+
+    function queryPrimaryComposerFooters(root) {
+      const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+      const all = scope.querySelectorAll('.agy-composer-footer');
+      const result = [];
+      for (let i = 0; i < all.length; i++) {
+        if (isPrimaryConversationComposerFooter(all[i])) {
+          result.push(all[i]);
+        }
+      }
+      return result;
+    }
+
+    /**
      * Walks up the React Fiber tree from a composer footer to locate `<S4.Provider value={Dd}>`
      * (`{ isOn: false, convId, start, stop }`) and invokes `.start()` directly when the input box
      * contains text (so `Suc` does not mount `[data-testid="voice-start-button"]`).
      */
     function tryStartVoiceViaFiber(scopeEl) {
       const footerEl =
-        scopeEl && scopeEl.classList && scopeEl.classList.contains('agy-composer-footer')
+        isPrimaryConversationComposerFooter(scopeEl)
           ? scopeEl
-          : (scopeEl && scopeEl.querySelector ? scopeEl.querySelector('.agy-composer-footer') : null) ||
-            document.querySelector('.agy-composer-footer');
+          : (scopeEl ? queryPrimaryComposerFooters(scopeEl)[0] : null) ||
+            queryPrimaryComposerFooters(document)[0] ||
+            null;
       if (!footerEl) return false;
 
       let curr = getReactFiber(footerEl);
       let depth = 0;
-      while (curr && depth < 45) {
+      while (curr && depth < 120) {
         const props = curr.memoizedProps;
         const val = props && props.value;
         if (
@@ -2398,6 +2661,7 @@
     let observedComposerBox = null;
     let composerResizeObserver = null;
     let observedBottomTerminalEl = null;
+    let lastVoiceDockPosCheckTs = 0;
 
     /**
      * Lifts the floating `[data-testid="voice-dock"]` cleanly above the conversation composer
@@ -2409,6 +2673,7 @@
       if (!voiceDock || voiceDock.classList.contains('cursor-grabbing')) {
         return;
       }
+      lastVoiceDockPosCheckTs = Date.now();
 
       if (voiceDock.getAttribute('data-agy-dock-drag-bound') !== 'true') {
         voiceDock.setAttribute('data-agy-dock-drag-bound', 'true');
@@ -2540,21 +2805,32 @@
      */
     function isFooterInCloudConversation(footerEl) {
       if (!footerEl) return false;
-      let curr = getReactFiber(footerEl);
+      const startFiber = getReactFiber(footerEl);
+      const now = Date.now();
+      const cached = footerEl._agyCloudCache;
+      if (cached && cached.fiber === startFiber && now - cached.ts < 2000) {
+        return cached.value;
+      }
+      const cacheAndReturn = (val) => {
+        footerEl._agyCloudCache = { fiber: startFiber, ts: now, value: Boolean(val) };
+        return Boolean(val);
+      };
+
+      let curr = startFiber;
       let depth = 0;
       let foundCascadeId = null;
-      while (curr && depth < 45) {
+      while (curr && depth < 120) {
         const props = curr.memoizedProps;
         if (props && typeof props === 'object') {
           if (props.isCloudProject === true) {
-            return true;
+            return cacheAndReturn(true);
           }
           if (
             props.conversationCapabilities &&
             typeof props.conversationCapabilities === 'object' &&
             props.conversationCapabilities.voice === false
           ) {
-            return true;
+            return cacheAndReturn(true);
           }
           if (!foundCascadeId && typeof props.cascadeId === 'string' && props.cascadeId) {
             foundCascadeId = props.cascadeId;
@@ -2569,7 +2845,7 @@
 
       if (foundCascadeId) {
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(foundCascadeId)) {
-          return true;
+          return cacheAndReturn(true);
         }
         if (cachedReduxStore && typeof cachedReduxStore.getState === 'function') {
           try {
@@ -2580,12 +2856,12 @@
               st.trajectorySummaries.summaries &&
               st.trajectorySummaries.summaries[foundCascadeId];
             if (sum && sum.cloud === true) {
-              return true;
+              return cacheAndReturn(true);
             }
           } catch {}
         }
       }
-      return false;
+      return cacheAndReturn(false);
     }
 
     function isVoiceAgentSvg(el) {
@@ -2601,7 +2877,7 @@
     function findNativeVoiceControlInFooter(footer) {
       if (!footer) return null;
       const direct = footer.querySelector(
-        '[data-testid="voice-live-pill"], [data-testid="voice-start-button"], [data-testid="voice-end-button"], [data-testid="voice-call-end"]'
+        '[data-testid="voice-live-pill"], [data-testid="voice-pill"], [data-testid="voice-start-button"], [data-testid="voice-end-button"], [data-testid="voice-call-end"]'
       );
       if (direct && direct.getAttribute('data-testid') !== VOICE_SWITCH_BTN_TEST_ID) {
         return direct;
@@ -2687,7 +2963,7 @@
      * composer card so they never collide.
      */
     function syncVoiceAgentSwitchButtons() {
-      const footers = document.querySelectorAll('.agy-composer-footer');
+      const footers = queryPrimaryComposerFooters(document);
       for (let i = 0; i < footers.length; i++) {
         const f = footers[i];
         const nativeControl = findNativeVoiceControlInFooter(f);
@@ -2812,7 +3088,16 @@
       for (let i = 0; i < existingDockBtns.length; i++) {
         existingDockBtns[i].remove();
       }
-      repositionVoiceDockAboveComposer(dockEndBtn);
+      const voiceDockEl = dockEndBtn.closest ? dockEndBtn.closest('[data-testid="voice-dock"]') : null;
+      const needsDockReposition =
+        !voiceDockEl ||
+        voiceDockEl.getAttribute('data-agy-dock-drag-bound') !== 'true' ||
+        !observedComposerBox ||
+        !observedComposerBox.isConnected ||
+        Date.now() - lastVoiceDockPosCheckTs >= 1000;
+      if (needsDockReposition) {
+        repositionVoiceDockAboveComposer(dockEndBtn);
+      }
     }
 
     /**
@@ -3015,7 +3300,7 @@
         }
         const defaultFlags = {
           'enable-developer-mode': true,
-          'enable-context-usage-indicator': false,
+          'enable-context-usage-indicator': hasFeature('contextUsageIndicator'),
           'enable-compact-slash-command': true,
           'enable-resource-manager': true,
           'enable-conversation-navigator': true,
@@ -3025,9 +3310,9 @@
           'enable-aux-pane-redesign': true,
           'enable-jetbox-terminal-v2': true,
           'enable-bottom-terminal-panel': true,
-          'enable-conversation-forking': true,
-          'enable-fork-at-historical-step': true,
-          'enable-fork-in-new-worktree': true,
+          'enable-conversation-forking': hasFeature('conversationForking'),
+          'enable-fork-at-historical-step': hasFeature('conversationForking'),
+          'enable-fork-in-new-worktree': hasFeature('conversationForking'),
           'enable-side-question-rework': true
         };
         let changed = false;
@@ -3043,7 +3328,12 @@
           current['enable-voice-remote-control'] = false;
           changed = true;
         }
-        if (window.localStorage.getItem(CONTEXT_INDICATOR_DISABLED_MIGRATION_KEY) !== 'true') {
+        if (hasFeature('contextUsageIndicator')) {
+          if (current['enable-context-usage-indicator'] !== true) {
+            current['enable-context-usage-indicator'] = true;
+            changed = true;
+          }
+        } else if (window.localStorage.getItem(CONTEXT_INDICATOR_DISABLED_MIGRATION_KEY) !== 'true') {
           window.localStorage.setItem(CONTEXT_INDICATOR_DISABLED_MIGRATION_KEY, 'true');
           if (current['enable-context-usage-indicator'] !== false) {
             current['enable-context-usage-indicator'] = false;
@@ -3076,8 +3366,65 @@
       } catch {}
     }
 
+    function ensureStandaloneForkFlagOverrides() {
+      try {
+        if (!window.localStorage) return;
+        const storageKey = 'jetski.developer.customFlagOverrides';
+        const raw = window.localStorage.getItem(storageKey);
+        let current = {};
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              current = parsed;
+            }
+          } catch {}
+        }
+        const forkFlags = [
+          'enable-conversation-forking',
+          'enable-fork-at-historical-step',
+          'enable-fork-in-new-worktree'
+        ];
+        let changed = false;
+        if (hasFeature('conversationForking')) {
+          for (const flagName of forkFlags) {
+            if (current[flagName] !== true) {
+              current[flagName] = true;
+              changed = true;
+            }
+          }
+        } else if (!hasFeature('curatedFeatureFlags')) {
+          for (const flagName of forkFlags) {
+            if (flagName in current) {
+              delete current[flagName];
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          const nextRaw = JSON.stringify(current);
+          window.localStorage.setItem(storageKey, nextRaw);
+          try {
+            window.dispatchEvent(new Event('agy-flag-overrides-write'));
+          } catch {}
+          try {
+            window.dispatchEvent(
+              new StorageEvent('storage', {
+                key: storageKey,
+                oldValue: raw,
+                newValue: nextRaw,
+                storageArea: window.localStorage
+              })
+            );
+          } catch {}
+        }
+      } catch {}
+    }
+
     if (hasFeature('curatedFeatureFlags')) {
       ensureDefaultCustomFlagOverrides();
+    } else if (hasFeature('conversationForking')) {
+      ensureStandaloneForkFlagOverrides();
     }
 
     let hasCleanedLegacyContextLimits = false;
@@ -3579,14 +3926,15 @@
     const COMPACT_CONTAINER_TEST_ID = 'context-usage-compact-container';
     const COMPACT_BUTTON_TEST_ID = 'context-usage-compact-button';
 
-    let cachedAgentService = null;
-    let cachedOptimisticTrajectory = null;
-    let cachedTrajectoriesContext = null;
     let lastGlobalCascadeConfig = null;
     const lastCascadeConfigByConvo = new Map();
     const lastCustomAgentSpecByConvo = new Map();
     const compactingConvoIds = new Set();
     const compactErrorByConvo = new Map();
+
+    let trajStateSyncTimer = null;
+    let lastTrajObserveTs = 0;
+    let lastTrajObserveSize = -1;
 
     /**
      * Observes `provider.setState` on loaded conversation providers only when the optional
@@ -3604,6 +3952,19 @@
       } catch {}
       if (!statesMap || typeof statesMap.entries !== 'function') return;
 
+      const now = Date.now();
+      if (
+        typeof statesMap.size === 'number' &&
+        statesMap.size === lastTrajObserveSize &&
+        now - lastTrajObserveTs < 2000
+      ) {
+        return;
+      }
+      lastTrajObserveTs = now;
+      if (typeof statesMap.size === 'number') {
+        lastTrajObserveSize = statesMap.size;
+      }
+
       for (const [, entry] of statesMap.entries()) {
         const provider = entry && entry.provider;
         if (
@@ -3618,11 +3979,15 @@
           const origSetState = provider.setState.bind(provider);
           provider.setState = function (nextState) {
             const res = origSetState(nextState);
-            if (isContextUsageIndicatorEnabled()) {
-              requestAnimationFrame(() => {
-                syncCustomContextUsageIndicators();
-                customizeContextUsagePanel();
-              });
+            if (isContextUsageIndicatorEnabled() && trajStateSyncTimer === null) {
+              const delay = activeCustomContextPopover ? 16 : 250;
+              trajStateSyncTimer = setTimeout(() => {
+                trajStateSyncTimer = null;
+                requestAnimationFrame(() => {
+                  syncCustomContextUsageIndicators();
+                  customizeContextUsagePanel();
+                });
+              }, delay);
             }
             return res;
           };
@@ -4044,6 +4409,519 @@
     }
 
     /**
+     * Sets the 3 external conversation-forking booleans on a `conversationView` feature object.
+     * Returns `true` if any property changed.
+     */
+    function patchForkFlagFields(obj) {
+      if (!obj || typeof obj !== 'object') return false;
+      let changed = false;
+      if (obj.conversationForkingEnabled !== true) {
+        obj.conversationForkingEnabled = true;
+        changed = true;
+      }
+      if (obj.conversationForkingHistoricalStep !== true) {
+        obj.conversationForkingHistoricalStep = true;
+        changed = true;
+      }
+      if (obj.conversationForkingNewWorktree !== true) {
+        obj.conversationForkingNewWorktree = true;
+        changed = true;
+      }
+      return changed;
+    }
+
+    /**
+     * Patches a FeatureManager `conversationView` config entry in place so Antigravity's native
+     * `Nj().get("conversationView")` enables conversation forking on external release builds,
+     * where `sqa`'s `canApplyDeveloperOverrides` is `false` and `jetski.developer.customFlagOverrides`
+     * from storage are ignored during `tna` evaluation.
+     */
+    function patchConversationViewConfig(cvConfig) {
+      if (!cvConfig || typeof cvConfig !== 'object') return false;
+      let changed = false;
+      if (cvConfig.feature && typeof cvConfig.feature === 'object') {
+        if (patchForkFlagFields(cvConfig.feature)) changed = true;
+      }
+      if (cvConfig.default && typeof cvConfig.default === 'object') {
+        if (patchForkFlagFields(cvConfig.default)) changed = true;
+      }
+      const ruleGroups = [cvConfig.applyFirst, cvConfig.applyAll, cvConfig.important];
+      for (let g = 0; g < ruleGroups.length; g++) {
+        const group = ruleGroups[g];
+        if (!Array.isArray(group)) continue;
+        for (let i = 0; i < group.length; i++) {
+          const rule = group[i];
+          if (!rule || !rule.feature || typeof rule.feature !== 'object') continue;
+          if (rule.feature.conversationForkingEnabled === false) {
+            delete rule.feature.conversationForkingEnabled;
+            changed = true;
+          }
+          if (rule.feature.conversationForkingHistoricalStep === false) {
+            delete rule.feature.conversationForkingHistoricalStep;
+            changed = true;
+          }
+          if (rule.feature.conversationForkingNewWorktree === false) {
+            delete rule.feature.conversationForkingNewWorktree;
+            changed = true;
+          }
+        }
+      }
+      return changed;
+    }
+
+    /**
+     * Removes explicit `false` fork overrides from a skin or variant `conversationView` entry
+     * without introducing unrelated keys onto that override object.
+     */
+    function stripFalseForkOverrides(entry) {
+      if (!entry || typeof entry !== 'object') return false;
+      let changed = false;
+      const targets = [entry.feature, entry.default];
+      for (let i = 0; i < targets.length; i++) {
+        const obj = targets[i];
+        if (!obj || typeof obj !== 'object') continue;
+        if (obj.conversationForkingEnabled === false) {
+          delete obj.conversationForkingEnabled;
+          changed = true;
+        }
+        if (obj.conversationForkingHistoricalStep === false) {
+          delete obj.conversationForkingHistoricalStep;
+          changed = true;
+        }
+        if (obj.conversationForkingNewWorktree === false) {
+          delete obj.conversationForkingNewWorktree;
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    /**
+     * Collects live `FeatureManager` (`tna`) instances reachable from `cachedFeatureManager` and
+     * `cachedFeatureProviderFiber`'s `vna.Provider` child (including its React `alternate`).
+     */
+    function collectLiveFeatureManagers() {
+      const managers = [];
+      const addIfValid = (val) => {
+        if (
+          val &&
+          typeof val === 'object' &&
+          val.config &&
+          val.getCache instanceof Map &&
+          typeof val.get === 'function' &&
+          managers.indexOf(val) === -1
+        ) {
+          managers.push(val);
+        }
+      };
+      addIfValid(cachedFeatureManager);
+      if (cachedFeatureProviderFiber) {
+        const c1 = cachedFeatureProviderFiber.child;
+        if (c1 && c1.memoizedProps) addIfValid(c1.memoizedProps.value);
+        const alt = cachedFeatureProviderFiber.alternate;
+        const c2 = alt && alt.child;
+        if (c2 && c2.memoizedProps) addIfValid(c2.memoizedProps.value);
+      }
+      return managers;
+    }
+
+    /**
+     * Unlocks Antigravity's native conversation forking UI (`Fork >` submenu in sidebar 3-dot
+     * menus, pane header menu, per-message fork toolbar/context menu, historical-step forking,
+     * git worktree `Fork in Shared Workspace`, and `Forked from` banners) by patching
+     * `conversationView` on `FeatureManager` (`tna`) and `FeatureProvider` (`sqa`), evicting
+     * cached evaluations, and bumping `sqa`'s numeric refresh state once so mounted consumers
+     * re-read the updated context.
+     */
+    function enableNativeConversationForking(startEl) {
+      if (!hasFeature('conversationForking')) return false;
+
+      // Fast path: once patched and provider-bumped, confirm in O(1) that every live
+      // FeatureManager instance still evaluates all 3 fork flags to true.
+      if (conversationForkPatched && conversationForkProviderBumped && cachedFeatureManager) {
+        const liveManagers = collectLiveFeatureManagers();
+        let allEnabled = liveManagers.length > 0;
+        for (let i = 0; i < liveManagers.length; i++) {
+          const fm = liveManagers[i];
+          const cv = fm.getCache.get('conversationView');
+          if (
+            cv &&
+            (cv.conversationForkingEnabled !== true ||
+              cv.conversationForkingHistoricalStep !== true ||
+              cv.conversationForkingNewWorktree !== true)
+          ) {
+            allEnabled = false;
+            break;
+          }
+          const cfgCv = fm.config && fm.config.conversationView;
+          const baseObj = cfgCv && (cfgCv.feature || cfgCv.default);
+          if (
+            baseObj &&
+            (baseObj.conversationForkingEnabled !== true ||
+              baseObj.conversationForkingHistoricalStep !== true ||
+              baseObj.conversationForkingNewWorktree !== true)
+          ) {
+            allEnabled = false;
+            break;
+          }
+        }
+        if (allEnabled) return true;
+        conversationForkPatched = false;
+      }
+
+      if (!cachedFeatureManager || !cachedFeatureProviderFiber) {
+        const probes = [];
+        if (startEl) probes.push(startEl);
+        const probeSelectors = [
+          '[data-testid="conversation-kebab"]',
+          '[data-testid="sidebar-search-button"]',
+          '[data-testid="pane-titlebar-toolbar"]',
+          '[data-testid="agent-input-box"]',
+          '[data-testid="title-menu-bar"]',
+          '[role="navigation"][aria-label="Sidebar"]',
+          '.agy-shell'
+        ];
+        for (let i = 0; i < probeSelectors.length; i++) {
+          const el = document.querySelector(probeSelectors[i]);
+          if (el) probes.push(el);
+        }
+        for (let i = 0; i < probes.length; i++) {
+          inspectFiberAncestors(probes[i]);
+          if (cachedFeatureManager && cachedFeatureProviderFiber) break;
+        }
+      }
+
+      const managers = collectLiveFeatureManagers();
+      const anaFiber = cachedFeatureProviderFiber;
+      if (managers.length === 0 && !anaFiber) return false;
+
+      let configPatched = false;
+
+      // Patch the source `featureManagerV2` passed into `sqa` (and its React alternate) so every
+      // subsequent `new tna(b, ...)` created on Mendel load or resize keeps forking enabled.
+      const providerFibers = [];
+      if (anaFiber) providerFibers.push(anaFiber);
+      if (anaFiber && anaFiber.alternate) providerFibers.push(anaFiber.alternate);
+      for (let i = 0; i < providerFibers.length; i++) {
+        const props = providerFibers[i].memoizedProps;
+        const fm = props && props.featureManagerV2;
+        if (fm && typeof fm === 'object') {
+          if (fm.platformComponents && patchConversationViewConfig(fm.platformComponents.conversationView)) {
+            configPatched = true;
+          }
+          if (fm.features && patchConversationViewConfig(fm.features.conversationView)) {
+            configPatched = true;
+          }
+          if (fm.skins && typeof fm.skins === 'object') {
+            const skinList = Object.values(fm.skins);
+            for (let s = 0; s < skinList.length; s++) {
+              const skinDef = skinList[s] && skinList[s].skin;
+              if (!skinDef || typeof skinDef !== 'object') continue;
+              if (skinDef.platformComponents && stripFalseForkOverrides(skinDef.platformComponents.conversationView)) {
+                configPatched = true;
+              }
+              if (skinDef.features && stripFalseForkOverrides(skinDef.features.conversationView)) {
+                configPatched = true;
+              }
+            }
+          }
+        }
+      }
+
+      let verifiedEnabled = false;
+      let primaryManager = null;
+      for (let i = 0; i < managers.length; i++) {
+        const tkaValue = managers[i];
+        if (!primaryManager) primaryManager = tkaValue;
+        if (tkaValue.config && patchConversationViewConfig(tkaValue.config.conversationView)) {
+          configPatched = true;
+        }
+        if (tkaValue.skin && stripFalseForkOverrides(tkaValue.skin.conversationView)) {
+          configPatched = true;
+        }
+        if (tkaValue.baselineSkin && stripFalseForkOverrides(tkaValue.baselineSkin.conversationView)) {
+          configPatched = true;
+        }
+        if (Array.isArray(tkaValue.variantFeatures)) {
+          for (let v = 0; v < tkaValue.variantFeatures.length; v++) {
+            const vf = tkaValue.variantFeatures[v];
+            if (vf && stripFalseForkOverrides(vf.conversationView)) {
+              configPatched = true;
+            }
+          }
+        }
+
+        const prevCached = tkaValue.getCache.get('conversationView');
+        if (prevCached && typeof prevCached === 'object') {
+          if (patchForkFlagFields(prevCached)) {
+            configPatched = true;
+          }
+        }
+        if (configPatched) {
+          tkaValue.getCache.delete('conversationView');
+          if (tkaValue.baselineCache instanceof Map) {
+            tkaValue.baselineCache.delete('conversationView');
+          }
+        }
+
+        let evaluatedCv = null;
+        try {
+          evaluatedCv = tkaValue.get('conversationView');
+        } catch {}
+        if (evaluatedCv && typeof evaluatedCv === 'object') {
+          if (patchForkFlagFields(evaluatedCv)) {
+            configPatched = true;
+          }
+          if (
+            evaluatedCv.conversationForkingEnabled === true &&
+            evaluatedCv.conversationForkingHistoricalStep === true &&
+            evaluatedCv.conversationForkingNewWorktree === true
+          ) {
+            verifiedEnabled = true;
+          }
+        }
+      }
+
+      // Trigger one state bump on `sqa`'s numeric Mendel-refresh `useState` hook (`[q, t]`) so
+      // React rebuilds `vna.Provider` with a fresh `tna` reference and re-renders mounted sidebar
+      // menus and message toolbars cleanly.
+      const needsProviderBump =
+        Boolean(anaFiber) &&
+        (configPatched || !conversationForkProviderBumped) &&
+        (!primaryManager || lastBumpedForkFeatureManager !== primaryManager);
+      if (needsProviderBump) {
+        const dispatchNumericStateHook = (fiberNode) => {
+          let hook = fiberNode && fiberNode.memoizedState;
+          while (hook) {
+            if (
+              typeof hook.memoizedState === 'number' &&
+              hook.queue &&
+              typeof hook.queue.dispatch === 'function'
+            ) {
+              if (primaryManager) lastBumpedForkFeatureManager = primaryManager;
+              conversationForkProviderBumped = true;
+              try {
+                hook.queue.dispatch((prev) => (typeof prev === 'number' ? prev + 1 : 1));
+              } catch {}
+              return true;
+            }
+            hook = hook.next;
+          }
+          return false;
+        };
+        if (!dispatchNumericStateHook(anaFiber) && anaFiber.alternate) {
+          dispatchNumericStateHook(anaFiber.alternate);
+        }
+      }
+
+      if (verifiedEnabled) {
+        conversationForkPatched = true;
+      }
+      return verifiedEnabled;
+    }
+
+    /**
+     * Removes the `customFlag: "windows-titlebar-redesign"` requirement from a FeatureManager
+     * rule group (`applyFirst`, `applyAll`, `important`) while keeping `host` (`Electron`) and
+     * `os` (`windows` / `linux`) checks intact so the redesigned logo-menu titlebar activates
+     * natively on Windows Electron even when Google disables the Mendel experiment server-side.
+     */
+    function stripTitlebarRedesignCustomFlagGate(entry) {
+      if (!entry || typeof entry !== 'object') return false;
+      let changed = false;
+      const ruleGroups = [entry.applyFirst, entry.applyAll, entry.important];
+      for (let g = 0; g < ruleGroups.length; g++) {
+        const group = ruleGroups[g];
+        if (!Array.isArray(group)) continue;
+        for (let i = 0; i < group.length; i++) {
+          const rule = group[i];
+          if (
+            rule &&
+            rule.runtimeGating &&
+            typeof rule.runtimeGating === 'object' &&
+            rule.runtimeGating.customFlag === 'windows-titlebar-redesign'
+          ) {
+            delete rule.runtimeGating.customFlag;
+            changed = true;
+          }
+        }
+      }
+      return changed;
+    }
+
+    /**
+     * Patches the source `featureManagerV2` schema (`platformComponents`, `outerShell`, `features`)
+     * so every future `new Doa(...)` created on 5-minute Mendel polls keeps `windows-titlebar-redesign`
+     * enabled on Windows/Linux Electron.
+     */
+    function patchTitlebarFeatureSource(fm) {
+      if (!fm || typeof fm !== 'object') return false;
+      let changed = false;
+      const buckets = [fm.platformComponents, fm.outerShell, fm.features];
+      const keys = ['titlebarComponent', 'desktopWindow', 'sidebarComponent'];
+      for (let b = 0; b < buckets.length; b++) {
+        const bucket = buckets[b];
+        if (!bucket || typeof bucket !== 'object') continue;
+        for (let k = 0; k < keys.length; k++) {
+          if (stripTitlebarRedesignCustomFlagGate(bucket[keys[k]])) {
+            changed = true;
+          }
+        }
+      }
+      return changed;
+    }
+
+    /**
+     * Force-enables Antigravity's `windows-titlebar-redesign` (`showLogoMenu: true`, `showMenuBar: false`,
+     * `windowControlsReservePx: 138`, `heightPx: 46`, `topPaddingPx: 4`, `desktopWindow.enableDrag: true`)
+     * locally in `FeatureManager` (`Doa`) and `FeatureProvider` (`jwa`), evicts cached evaluations, and
+     * bumps `jwa`'s numeric refresh state hook once so the redesigned top-left logo dropdown mounts
+     * immediately and stays active across Mendel polls.
+     */
+    function enableNativeWindowsTitlebarRedesign(startEl) {
+      if (!hasFeature('windowsTitlebarRedesign')) return false;
+
+      // Fast path: once patched and provider-bumped, confirm in O(1) that every live
+      // FeatureManager still evaluates `titlebarComponent` with `showLogoMenu: true` and
+      // `showMenuBar: false` and that `[data-testid="app-logo-menu-trigger"]` is mounted.
+      if (titlebarRedesignPatched && titlebarRedesignProviderBumped && cachedFeatureManager) {
+        const liveManagers = collectLiveFeatureManagers();
+        let allEnabled = liveManagers.length > 0 && Boolean(document.querySelector('[data-testid="app-logo-menu-trigger"]'));
+        if (allEnabled) {
+          for (let i = 0; i < liveManagers.length; i++) {
+            const fm = liveManagers[i];
+            const tb = fm.getCache.get('titlebarComponent');
+            if (tb && (tb.showLogoMenu !== true || tb.showMenuBar !== false)) {
+              allEnabled = false;
+              break;
+            }
+          }
+        }
+        if (allEnabled) return true;
+        titlebarRedesignPatched = false;
+      }
+
+      if (!cachedFeatureManager || !cachedFeatureProviderFiber) {
+        const probes = [];
+        if (startEl) probes.push(startEl);
+        const probeSelectors = [
+          '[data-testid="title-menu-bar"]',
+          '[data-testid="app-logo-menu-trigger"]',
+          '[data-testid="sidebar-search-button"]',
+          '[data-testid="header-new-conversation-button"]',
+          '[data-testid="pane-titlebar-toolbar"]',
+          '[role="navigation"][aria-label="Sidebar"]',
+          '.agy-shell'
+        ];
+        for (let i = 0; i < probeSelectors.length; i++) {
+          const el = document.querySelector(probeSelectors[i]);
+          if (el) probes.push(el);
+        }
+        for (let i = 0; i < probes.length; i++) {
+          inspectFiberAncestors(probes[i]);
+          if (cachedFeatureManager && cachedFeatureProviderFiber) break;
+        }
+      }
+
+      const managers = collectLiveFeatureManagers();
+      const anaFiber = cachedFeatureProviderFiber;
+      if (managers.length === 0 && !anaFiber) return false;
+
+      let configPatched = false;
+
+      // Patch the source `featureManagerV2` passed into `jwa` (and its React alternate) so every
+      // subsequent `new Doa(b, ...)` created on Mendel refreshes keeps `windows-titlebar-redesign` active.
+      const providerFibers = [];
+      if (anaFiber) providerFibers.push(anaFiber);
+      if (anaFiber && anaFiber.alternate) providerFibers.push(anaFiber.alternate);
+      for (let i = 0; i < providerFibers.length; i++) {
+        const props = providerFibers[i].memoizedProps;
+        if (props && props.featureManagerV2 && patchTitlebarFeatureSource(props.featureManagerV2)) {
+          configPatched = true;
+        }
+      }
+
+      let verifiedEnabled = false;
+      let primaryManager = null;
+      const targetFeatureKeys = ['titlebarComponent', 'desktopWindow', 'sidebarComponent'];
+      for (let i = 0; i < managers.length; i++) {
+        const fm = managers[i];
+        if (!primaryManager) primaryManager = fm;
+        if (fm.config && typeof fm.config === 'object') {
+          for (let k = 0; k < targetFeatureKeys.length; k++) {
+            if (stripTitlebarRedesignCustomFlagGate(fm.config[targetFeatureKeys[k]])) {
+              configPatched = true;
+            }
+          }
+        }
+        if (
+          fm.runtimeEnvironment &&
+          Array.isArray(fm.runtimeEnvironment.customFlags) &&
+          fm.runtimeEnvironment.customFlags.indexOf('windows-titlebar-redesign') === -1
+        ) {
+          fm.runtimeEnvironment.customFlags.push('windows-titlebar-redesign');
+          configPatched = true;
+        }
+
+        const prevTb = fm.getCache.get('titlebarComponent');
+        if (configPatched || (prevTb && (prevTb.showLogoMenu !== true || prevTb.showMenuBar !== false))) {
+          for (let k = 0; k < targetFeatureKeys.length; k++) {
+            fm.getCache.delete(targetFeatureKeys[k]);
+            if (fm.baselineCache instanceof Map) {
+              fm.baselineCache.delete(targetFeatureKeys[k]);
+            }
+          }
+        }
+
+        let evaluatedTb = null;
+        try {
+          evaluatedTb = fm.get('titlebarComponent');
+        } catch {}
+        if (evaluatedTb && evaluatedTb.showLogoMenu === true && evaluatedTb.showMenuBar === false) {
+          verifiedEnabled = true;
+        }
+      }
+
+      // Bump `jwa`'s numeric Mendel-refresh `useState` hook once so React rebuilds `Foa.Provider`
+      // with a fresh `Doa` reference and swaps out `[data-testid="title-menu-bar"]` for
+      // `[data-testid="app-logo-menu-trigger"]` + native 46px `titleBarOverlay` height via `umb()`.
+      const hasLogoTriggerDom = Boolean(document.querySelector('[data-testid="app-logo-menu-trigger"]'));
+      const needsProviderBump =
+        Boolean(anaFiber) &&
+        (configPatched || !titlebarRedesignProviderBumped || !hasLogoTriggerDom) &&
+        (!primaryManager || lastBumpedTitlebarFeatureManager !== primaryManager);
+      if (needsProviderBump) {
+        const dispatchNumericStateHook = (fiberNode) => {
+          let hook = fiberNode && fiberNode.memoizedState;
+          while (hook) {
+            if (
+              typeof hook.memoizedState === 'number' &&
+              hook.queue &&
+              typeof hook.queue.dispatch === 'function'
+            ) {
+              if (primaryManager) lastBumpedTitlebarFeatureManager = primaryManager;
+              titlebarRedesignProviderBumped = true;
+              try {
+                hook.queue.dispatch((prev) => (typeof prev === 'number' ? prev + 1 : 1));
+              } catch {}
+              return true;
+            }
+            hook = hook.next;
+          }
+          return false;
+        };
+        if (!dispatchNumericStateHook(anaFiber) && anaFiber.alternate) {
+          dispatchNumericStateHook(anaFiber.alternate);
+        }
+      }
+
+      if (verifiedEnabled && hasLogoTriggerDom) {
+        titlebarRedesignPatched = true;
+      }
+      return verifiedEnabled;
+    }
+
+    /**
      * Returns the SVG markup for the native `Compact context` button inside
      * `[data-testid="context-usage-panel"]` based on the current state (`ready`, `compacting`, `compacted`).
      */
@@ -4192,19 +5070,39 @@
         if (window.localStorage) {
           const raw = window.localStorage.getItem('jetski.developer.customFlagOverrides');
           if (raw) {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object' && parsed['enable-context-usage-indicator'] === true) {
-              flagEnabled = true;
+            if (raw === isContextUsageIndicatorEnabled._lastRaw) {
+              flagEnabled = Boolean(isContextUsageIndicatorEnabled._lastFlag);
+            } else {
+              const parsed = JSON.parse(raw);
+              flagEnabled = Boolean(
+                parsed && typeof parsed === 'object' && parsed['enable-context-usage-indicator'] === true
+              );
+              isContextUsageIndicatorEnabled._lastRaw = raw;
+              isContextUsageIndicatorEnabled._lastFlag = flagEnabled;
             }
           }
         }
       } catch {}
-      if (!flagEnabled) {
-        return false;
-      }
       try {
         if (!cachedServices) ensureCoreContexts();
         const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
+        if (!flagEnabled && storageSvc && typeof storageSvc.get === 'function') {
+          const rawSvcFlags = storageSvc.get('jetski.developer.customFlagOverrides');
+          if (rawSvcFlags) {
+            const parsedSvc =
+              typeof rawSvcFlags === 'string' ? JSON.parse(rawSvcFlags) : rawSvcFlags;
+            if (
+              parsedSvc &&
+              typeof parsedSvc === 'object' &&
+              parsedSvc['enable-context-usage-indicator'] === true
+            ) {
+              flagEnabled = true;
+            }
+          }
+        }
+        if (!flagEnabled) {
+          return false;
+        }
         if (storageSvc && typeof storageSvc.get === 'function') {
           const val = storageSvc.get('contextUsageIndicatorEnabled');
           if (val === 'false' || val === false) {
@@ -4212,7 +5110,7 @@
           }
         }
       } catch {}
-      return true;
+      return flagEnabled;
     }
 
     function getFooterConversationInfo(footerEl) {
@@ -4224,9 +5122,22 @@
       };
       if (!footerEl) return info;
 
-      let curr = getReactFiber(footerEl);
+      const forceFresh = arguments[1] === true;
+      const startFiber = getReactFiber(footerEl);
+      const now = Date.now();
+      if (
+        !forceFresh &&
+        cachedTrajectoriesContext &&
+        footerEl._agyFooterInfoCache &&
+        footerEl._agyFooterInfoCache.fiber === startFiber &&
+        now - footerEl._agyFooterInfoCache.ts < 750
+      ) {
+        return footerEl._agyFooterInfoCache.info;
+      }
+
+      let curr = startFiber;
       let depth = 0;
-      while (curr && depth < 50) {
+      while (curr && depth < 250) {
         const props = curr.memoizedProps;
         if (props && typeof props === 'object') {
           if (!info.conversationId && typeof props.cascadeId === 'string' && props.cascadeId) {
@@ -4248,6 +5159,26 @@
           if (
             props.value &&
             typeof props.value === 'object' &&
+            props.value.config &&
+            props.value.getCache instanceof Map &&
+            typeof props.value.get === 'function'
+          ) {
+            if (props.value !== cachedFeatureManager) {
+              cachedFeatureManager = props.value;
+              conversationForkPatched = false;
+              titlebarRedesignPatched = false;
+            }
+          }
+          if (
+            props.featureManagerV2 &&
+            typeof props.featureManagerV2 === 'object' &&
+            'userCohort' in props
+          ) {
+            cachedFeatureProviderFiber = curr;
+          }
+          if (
+            props.value &&
+            typeof props.value === 'object' &&
             typeof props.value.appendOptimisticUserMessage === 'function'
           ) {
             cachedOptimisticTrajectory = props.value;
@@ -4262,13 +5193,29 @@
             cachedTrajectoriesContext = props.value;
           }
         }
-        const hookedCfg = harvestCascadeConfigFromFiberHooks(curr);
-        if (hookedCfg && !info.cascadeConfig) {
-          info.cascadeConfig = hookedCfg.cascadeConfig;
-          info.customAgentSpec = hookedCfg.customAgentSpec;
+        if (!info.cascadeConfig) {
+          const hookedCfg = harvestCascadeConfigFromFiberHooks(curr);
+          if (hookedCfg) {
+            info.cascadeConfig = hookedCfg.cascadeConfig;
+            info.customAgentSpec = hookedCfg.customAgentSpec;
+          }
+        }
+        if (
+          info.conversationId &&
+          info.cascadeConfig &&
+          cachedTrajectoriesContext &&
+          cachedOptimisticTrajectory
+        ) {
+          break;
         }
         curr = curr.return;
         depth++;
+      }
+      if (!cachedTrajectoriesContext) {
+        ensureCoreContexts();
+      }
+      if (info.conversationId) {
+        footerEl._agyFooterInfoCache = { fiber: startFiber, ts: now, info };
       }
       return info;
     }
@@ -4296,6 +5243,22 @@
         state = provider.getState();
       } catch {}
       const usage = state && state.contextWindowUsage;
+      const stepsLen =
+        state && state.trajectorySlice && Array.isArray(state.trajectorySlice.stepsInSlice)
+          ? state.trajectorySlice.stepsInSlice.length
+          : 0;
+      const compLen =
+        state && Array.isArray(state.compactedAtStepIndices) ? state.compactedAtStepIndices.length : 0;
+      if (
+        entry._agyCwCache &&
+        entry._agyCwCache.state === state &&
+        entry._agyCwCache.usage === usage &&
+        entry._agyCwCache.stepsLen === stepsLen &&
+        entry._agyCwCache.compLen === compLen
+      ) {
+        return entry._agyCwCache.result;
+      }
+
       const maxTokens = (usage && Number(usage.maxContextTokens)) || 256000;
       if (maxTokens <= 0) {
         return null;
@@ -4303,7 +5266,7 @@
 
       const usedTokens = Math.max(0, Number(usage && usage.estimatedTokensUsed) || 0);
       if (usedTokens === 0) {
-        return {
+        const zeroResult = {
           usedTokens: 0,
           maxTokens,
           usedFraction: 0,
@@ -4312,6 +5275,8 @@
           freeTokens: maxTokens,
           compactedSinceLastCall: false
         };
+        entry._agyCwCache = { state, usage, stepsLen, compLen, result: zeroResult };
+        return zeroResult;
       }
 
       const tokenGroups = Array.isArray(usage.tokenGroups) ? usage.tokenGroups : [];
@@ -4366,7 +5331,7 @@
         compactedSinceLastCall = true;
       }
 
-      return {
+      const result = {
         usedTokens,
         maxTokens,
         usedFraction,
@@ -4375,6 +5340,8 @@
         freeTokens,
         compactedSinceLastCall
       };
+      entry._agyCwCache = { state, usage, stepsLen, compLen, result };
+      return result;
     }
 
     function closeCustomContextUsagePopover() {
@@ -4490,7 +5457,7 @@
           if (typeof t.click === 'function') t.click();
         }
       } catch {}
-      const footerInfo = getFooterConversationInfo(footerEl);
+      const footerInfo = getFooterConversationInfo(footerEl, true);
       const conversationId = footerInfo.conversationId || triggerBtn.getAttribute('data-conversation-id');
       const summary = computeContextWindowSummaryForConvo(conversationId);
       if (!summary) return;
@@ -4550,13 +5517,61 @@
     }
 
     /**
-     * Mounts and updates `[data-testid="context-usage-indicator"]` inside `.agy-composer-footer`
-     * on Antigravity 2.30.0+ where `buildBindings.contextUsageIndicator` is omitted from the external
-     * bundle (`f_0000ca`), while automatically deferring to any native indicator if present.
+     * Extracts the percentage label (`42%` or `~42%` after compaction) from Antigravity 2.38.0+'s
+     * native `[data-testid="context-usage-indicator"]` `aria-label`.
+     */
+    function parseNativeContextPercentLabel(ariaLabel) {
+      if (!ariaLabel || typeof ariaLabel !== 'string') return '';
+      const match = ariaLabel.match(/(\d+)\s*%/);
+      if (!match) return '';
+      const isCompacted = /\bcompacted\b|\babout\b/i.test(ariaLabel);
+      return (isCompacted ? '~' : '') + match[1] + '%';
+    }
+
+    /**
+     * Enhances Antigravity 2.38.0+'s native icon-only `[data-testid="context-usage-indicator"]` ring
+     * button by appending a live tabular-nums percentage label (`42%` / `~42%`) driven directly by
+     * Antigravity's own `aria-label` so numbers stay exact with zero duplicate buttons.
+     */
+    function syncNativeContextIndicatorLabel(nativeBtn) {
+      if (!nativeBtn) return;
+      const updateLabel = () => {
+        const targetLabel = parseNativeContextPercentLabel(nativeBtn.getAttribute('aria-label'));
+        let labelSpan = nativeBtn.querySelector('span[data-agy-cw-native-label="true"]');
+        if (!targetLabel) {
+          if (labelSpan) labelSpan.remove();
+          return;
+        }
+        if (!labelSpan) {
+          labelSpan = document.createElement('span');
+          labelSpan.setAttribute('data-agy-cw-native-label', 'true');
+          nativeBtn.appendChild(labelSpan);
+        }
+        if (labelSpan.textContent !== targetLabel) {
+          labelSpan.textContent = targetLabel;
+        }
+      };
+
+      updateLabel();
+
+      if (!nativeBtn._agyCwAriaObs && typeof MutationObserver === 'function') {
+        const ariaObs = new MutationObserver(updateLabel);
+        ariaObs.observe(nativeBtn, {
+          attributes: true,
+          attributeFilter: ['aria-label']
+        });
+        nativeBtn._agyCwAriaObs = ariaObs;
+      }
+    }
+
+    /**
+     * Enhances Antigravity 2.38.0+'s native `[data-testid="context-usage-indicator"]` ring with a live
+     * percentage number, or mounts our custom `[data-testid="context-usage-indicator"]` fallback inside
+     * `.agy-composer-footer` on older builds where the native indicator is absent.
      */
     function syncCustomContextUsageIndicators() {
       const enabled = isContextUsageIndicatorEnabled();
-      const footers = document.querySelectorAll('.agy-composer-footer');
+      const footers = queryPrimaryComposerFooters(document);
 
       for (let i = 0; i < footers.length; i++) {
         const footer = footers[i];
@@ -4567,7 +5582,18 @@
           'button[' + CUSTOM_CONTEXT_INDICATOR_ATTR + '="true"]'
         );
 
-        if (nativeIndicator || !enabled) {
+        if (nativeIndicator) {
+          if (existingCustom) {
+            if (activeCustomContextTriggerBtn === existingCustom) {
+              closeCustomContextUsagePopover();
+            }
+            existingCustom.remove();
+          }
+          syncNativeContextIndicatorLabel(nativeIndicator);
+          continue;
+        }
+
+        if (!enabled) {
           if (existingCustom) {
             if (activeCustomContextTriggerBtn === existingCustom) {
               closeCustomContextUsagePopover();
@@ -4578,6 +5604,9 @@
         }
 
         const footerInfo = getFooterConversationInfo(footer);
+        if (cachedTrajectoriesContext) {
+          observeTrajectoryStateUpdates(cachedTrajectoriesContext);
+        }
         const conversationId = footerInfo.conversationId;
         const summary = conversationId ? computeContextWindowSummaryForConvo(conversationId) : null;
 
@@ -4591,9 +5620,23 @@
           continue;
         }
 
-        const rightToolbar =
-          footer.querySelector('.shrink-0.flex.items-center') || footer.lastElementChild;
+        const rightTarget = findComposerRightActionTarget(footer);
+        const rightToolbar = rightTarget.actionGroup;
         if (!rightToolbar) continue;
+
+        const rawLeadingAnchor = rightToolbar.querySelector(
+          '[data-tooltip-id="input-send-button-record-tooltip"], [data-testid="agy-voice-switch-here-button"], [data-testid="voice-input-button"], [data-testid="voice-agent-button"], [data-testid="voice-pill"], [data-testid*="voice"]'
+        );
+        let leadingAnchor = rawLeadingAnchor;
+        while (leadingAnchor && leadingAnchor.parentElement && leadingAnchor.parentElement !== rightToolbar) {
+          leadingAnchor = leadingAnchor.parentElement;
+        }
+        const anchorBefore =
+          (leadingAnchor && leadingAnchor.parentElement === rightToolbar
+            ? leadingAnchor
+            : null) ||
+          rightTarget.anchorControl ||
+          rightToolbar.lastElementChild;
 
         let btn = existingCustom;
         if (!btn) {
@@ -4626,16 +5669,16 @@
             }
           });
 
-          const anchorBefore = rightToolbar.lastElementChild;
           if (anchorBefore) {
             rightToolbar.insertBefore(btn, anchorBefore);
           } else {
             rightToolbar.appendChild(btn);
           }
         } else {
-          const anchorBefore = rightToolbar.lastElementChild;
           if (anchorBefore && anchorBefore !== btn && btn.nextElementSibling !== anchorBefore) {
             rightToolbar.insertBefore(btn, anchorBefore);
+          } else if (!anchorBefore && btn.parentElement !== rightToolbar) {
+            rightToolbar.appendChild(btn);
           }
         }
 
@@ -4928,64 +5971,80 @@
     }
 
     function runMainWorldPass() {
+      if (hasFeature('windowsTitlebarRedesign')) {
+        try { enableNativeWindowsTitlebarRedesign(); } catch {}
+      }
+      if (hasFeature('conversationForking')) {
+        try { enableNativeConversationForking(); } catch {}
+      }
       if (hasFeature('viewInFileExplorer')) {
-        injectOpenInExplorerMenuItem();
+        try { injectOpenInExplorerMenuItem(); } catch {}
       }
       if (hasFeature('usageLimitPill')) {
-        mountUsageLimitPill();
+        try { mountUsageLimitPill(); } catch {}
       }
       if (hasFeature('voiceLiveButton')) {
-        syncVoiceAgentSwitchButtons();
+        try { syncVoiceAgentSwitchButtons(); } catch {}
       }
       if (hasFeature('keepFinishedAtTop')) {
-        syncFinishedConversationsToTop();
+        try { syncFinishedConversationsToTop(); } catch {}
       }
       if (hasFeature('curatedFeatureFlags')) {
-        cleanLegacyContextLimitStorage();
+        try { cleanLegacyContextLimitStorage(); } catch {}
       }
       if (hasFeature('bottomTerminalDrawer')) {
-        ensureBottomTerminalPlacementDefault();
+        try { ensureBottomTerminalPlacementDefault(); } catch {}
       }
       if (hasFeature('inlineAutocomplete')) {
-        enableNativeInlineAutocomplete();
+        try { enableNativeInlineAutocomplete(); } catch {}
       }
       if (hasFeature('contextUsageIndicator')) {
-        syncCustomContextUsageIndicators();
-        customizeContextUsagePanel();
+        try { syncCustomContextUsageIndicators(); } catch {}
+        try { customizeContextUsagePanel(); } catch {}
       }
       if (hasFeature('runningEmptyIcon')) {
-        const runningEmptyPath = document.querySelector('[data-testid="running-empty"] > svg > path');
-        if (runningEmptyPath && !runningEmptyPath.hasAttribute('data-agy-task-alt')) {
-          runningEmptyPath.setAttribute('data-agy-task-alt', 'true');
-          runningEmptyPath.setAttribute(
-            'd',
-            'M480.07-100q-78.84,0-148.2-29.92T211.18-211.13T129.93-331.76T100-479.93t29.92-148.2t81.22-120.68T331.8-830.07T480-860q63.2,0 119.6,19t103.47,53l-43.38,44.38q-38.77-26.69-83.99-41.54T480-800q-133,0-226.5,93.5T160-480t93.5,226.5T480-160t226.5-93.5T800-480q0-21.08-2.77-41.69t-8.31-40.08l48.46-48.84q11,30.85 16.81,63.46T860-480q0,78.85-29.92,148.2T748.87-211.15T628.24-129.93T480.07-100ZM423.23-309.85L267.08-466l42.15-42.15l114,114L817.85-789.38L860-747.23L423.23-309.85Z'
-          );
-        }
+        try {
+          const runningEmptyPath = document.querySelector('[data-testid="running-empty"] > svg > path');
+          if (runningEmptyPath && !runningEmptyPath.hasAttribute('data-agy-task-alt')) {
+            runningEmptyPath.setAttribute('data-agy-task-alt', 'true');
+            runningEmptyPath.setAttribute(
+              'd',
+              'M480.07-100q-78.84,0-148.2-29.92T211.18-211.13T129.93-331.76T100-479.93t29.92-148.2t81.22-120.68T331.8-830.07T480-860q63.2,0 119.6,19t103.47,53l-43.38,44.38q-38.77-26.69-83.99-41.54T480-800q-133,0-226.5,93.5T160-480t93.5,226.5T480-160t226.5-93.5T800-480q0-21.08-2.77-41.69t-8.31-40.08l48.46-48.84q11,30.85 16.81,63.46T860-480q0,78.85-29.92,148.2T748.87-211.15T628.24-129.93T480.07-100ZM423.23-309.85L267.08-466l42.15-42.15l114,114L817.85-789.38L860-747.23L423.23-309.85Z'
+            );
+          }
+        } catch {}
       }
     }
 
-    let rafId = null;
-    const obs = new MutationObserver(() => {
-      if (rafId !== null) return;
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        runMainWorldPass();
-      });
-    });
+    const MAIN_PASS_THROTTLE_MS = 180;
+    let mainPassTimer = null;
+    let lastMainPassTs = 0;
+    const scheduleMainWorldPass = () => {
+      if (mainPassTimer !== null) return;
+      const elapsed = Date.now() - lastMainPassTs;
+      const waitMs = elapsed >= MAIN_PASS_THROTTLE_MS ? 16 : MAIN_PASS_THROTTLE_MS - elapsed;
+      mainPassTimer = setTimeout(() => {
+        mainPassTimer = null;
+        requestAnimationFrame(() => {
+          lastMainPassTs = Date.now();
+          runMainWorldPass();
+        });
+      }, waitMs);
+    };
+    const obs = new MutationObserver(scheduleMainWorldPass);
 
     if (document.body) {
       obs.observe(document.body, {
         childList: true,
         subtree: true
       });
-      if (document.documentElement && hasFeature('usageLimitPill') && hasFeature('sidebarNavCollapse')) {
+      if (document.documentElement && hasFeature('usageLimitPill')) {
         const rootAttrObs = new MutationObserver(() => {
           mountUsageLimitPill();
         });
         rootAttrObs.observe(document.documentElement, {
           attributes: true,
-          attributeFilter: ['data-agy-nav-collapsed']
+          attributeFilter: ['data-agy-nav-collapsed', 'data-agy-logo-menu']
         });
       }
       if (hasFeature('usageLimitPill') || hasFeature('voiceLiveButton') || hasFeature('contextUsageIndicator')) {
@@ -5048,6 +6107,8 @@
       isFeatureEnabled('bottomTerminalDrawer') ||
       isFeatureEnabled('inlineAutocomplete') ||
       isFeatureEnabled('contextUsageIndicator') ||
+      isFeatureEnabled('windowsTitlebarRedesign') ||
+      isFeatureEnabled('conversationForking') ||
       isFeatureEnabled('curatedFeatureFlags') ||
       isFeatureEnabled('runningEmptyIcon');
     if (!needsMainWorld || mainWorldInjected || !g.document || !g.document.body) {
@@ -5106,50 +6167,54 @@
         margin-top: 0 !important;
       }
 
-      /* 2. Hide the 35px top application menu bar (Antigravity, Workspace, View, Window) */
-      html[${ATTR_COLLAPSED}="true"] [data-testid="title-menu-bar"],
-      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.shrink-0:has(> [data-testid="title-menu-bar"]),
-      html[${ATTR_COLLAPSED}="true"] [${ATTR_TOPBAR_WRAPPER}="true"] {
+      /* 2. Hide the legacy 30px/35px top application menu bar (Antigravity, Workspace, View, Window).
+         Scoped to :not([data-agy-logo-menu="true"]) because Antigravity's windows-titlebar-redesign
+         already removes the legacy top bar and applies native windowControlsReservePx: 138, heightPx: 46,
+         and drag-region styling. Guarding these rules avoids double right-padding or fighting native drag regions. */
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="title-menu-bar"],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-shell > div.shrink-0:has(> [data-testid="title-menu-bar"]),
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-shell > div.shrink-0:has(> div > [data-testid="title-menu-bar"]),
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [${ATTR_TOPBAR_WRAPPER}="true"] {
         display: none !important;
       }
 
-      /* Reserve space on the top-right for Windows native titleBarOverlay (- [] X) when the 35px top bar is hidden. */
-      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.right-0.z-50 > div {
+      /* Reserve space on the top-right for Windows native titleBarOverlay (- [] X) when the legacy 35px top bar is hidden. */
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-shell > div.flex-1 > div.absolute.right-0.z-50 > div {
         padding-right: max(138px, calc(100vw - env(titlebar-area-width, 100vw))) !important;
       }
-      html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"]:not([style*="padding-right: 8px"]),
-      html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]) {
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="pane-titlebar-toolbar"]:not([style*="padding-right: 8px"]),
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]) {
         padding-right: max(8px, calc(var(--right-cluster-width, 146px) - 4px - var(--aux-pane-width, 0px) - var(--card-gap-right, 0px))) !important;
       }
-      html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] {
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-side-panel-focus-scope="true"] > div[data-active-tab-id] {
         padding-right: calc(var(--right-cluster-width, 218px) + 4px) !important;
       }
 
-      /* Keep the window draggable along the exposed 40px top header row when the 35px menu bar is hidden */
-      html[${ATTR_COLLAPSED}="true"] [role="navigation"][aria-label="Sidebar"] > div:first-child,
-      html[${ATTR_COLLAPSED}="true"] .agy-sheet [class*="@container/titlebar"],
-      html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id],
-      html[${ATTR_COLLAPSED}="true"] [data-testid="plugin-view-title-bar"] {
+      /* Keep the window draggable along the exposed 40px top header row when the legacy 35px menu bar is hidden */
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [role="navigation"][aria-label="Sidebar"] > div:first-child,
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-sheet [class*="@container/titlebar"],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-side-panel-focus-scope="true"] > div[data-active-tab-id],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="plugin-view-title-bar"] {
         -webkit-app-region: drag !important;
       }
 
       /* Ensure interactive controls inside the 40px header row remain clickable (no-drag) */
-      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.left-0.z-50,
-      html[${ATTR_COLLAPSED}="true"] .agy-shell > div.flex-1 > div.absolute.right-0.z-50,
-      html[${ATTR_COLLAPSED}="true"] [data-testid="pane-titlebar-toolbar"],
-      html[${ATTR_COLLAPSED}="true"] [data-testid="sidebar-sash"],
-      html[${ATTR_COLLAPSED}="true"] [data-testid="side-panel-sash"],
-      html[${ATTR_COLLAPSED}="true"] [role="navigation"][aria-label="Sidebar"] > div:first-child button,
-      html[${ATTR_COLLAPSED}="true"] [role="navigation"][aria-label="Sidebar"] > div:first-child [role="button"],
-      html[${ATTR_COLLAPSED}="true"] [data-testid="plugin-view-title-bar"] button,
-      html[${ATTR_COLLAPSED}="true"] [data-testid="plugin-view-title-bar"] [role="button"],
-      html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] button,
-      html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] [role="button"],
-      html[${ATTR_COLLAPSED}="true"] [data-side-panel-focus-scope="true"] > div[data-active-tab-id] [role="tab"],
-      html[${ATTR_COLLAPSED}="true"] .agy-sheet [class*="@container/titlebar"] button,
-      html[${ATTR_COLLAPSED}="true"] .agy-sheet [class*="@container/titlebar"] a,
-      html[${ATTR_COLLAPSED}="true"] .agy-sheet [class*="@container/titlebar"] input,
-      html[${ATTR_COLLAPSED}="true"] .agy-sheet [class*="@container/titlebar"] [role="button"] {
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-shell > div.flex-1 > div.absolute.left-0.z-50,
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-shell > div.flex-1 > div.absolute.right-0.z-50,
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="pane-titlebar-toolbar"],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="sidebar-sash"],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="side-panel-sash"],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [role="navigation"][aria-label="Sidebar"] > div:first-child button,
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [role="navigation"][aria-label="Sidebar"] > div:first-child [role="button"],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="plugin-view-title-bar"] button,
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="plugin-view-title-bar"] [role="button"],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-side-panel-focus-scope="true"] > div[data-active-tab-id] button,
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-side-panel-focus-scope="true"] > div[data-active-tab-id] [role="button"],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-side-panel-focus-scope="true"] > div[data-active-tab-id] [role="tab"],
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-sheet [class*="@container/titlebar"] button,
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-sheet [class*="@container/titlebar"] a,
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-sheet [class*="@container/titlebar"] input,
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) .agy-sheet [class*="@container/titlebar"] [role="button"] {
         -webkit-app-region: no-drag !important;
       }
 
@@ -5162,18 +6227,37 @@
 
     if (isFeatureEnabled('headerSettings')) {
       cssParts.push(`
-      /* 3. Hide the bottom Settings footer bar in the left sidebar so Conversations extends to the bottom */
+      /* 3. Hide the bottom Settings footer bar in the left sidebar so Conversations extends to the bottom.
+         Use bounded child combinators (> and > div >) so we avoid expensive subtree :has() invalidation on
+         the conversations scroll container while still matching 2.35.0+'s optional WSL flex wrapper. */
       [role="navigation"][aria-label="Sidebar"] {
         padding-bottom: 0 !important;
       }
       [role="navigation"][aria-label="Sidebar"] [data-testid="settings-button"],
-      [role="navigation"][aria-label="Sidebar"] > div:has([data-testid="settings-button"]),
-      [role="navigation"][aria-label="Sidebar"] > div.h-px:has(+ div [data-testid="settings-button"]),
+      [role="navigation"][aria-label="Sidebar"] > div:has(> [data-testid="settings-button"]),
+      [role="navigation"][aria-label="Sidebar"] > div:has(> div > [data-testid="settings-button"]),
+      [role="navigation"][aria-label="Sidebar"] > div.h-px:has(+ div > [data-testid="settings-button"]),
+      [role="navigation"][aria-label="Sidebar"] > div.h-px:has(+ div > div > [data-testid="settings-button"]),
       [${ATTR_SETTINGS_FOOTER}="true"] {
         display: none !important;
       }
 
       button[data-testid="${HEADER_SETTINGS_TEST_ID}"] {
+        -webkit-app-region: no-drag !important;
+        position: relative;
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('swapSearchAndNewConversation')) {
+      cssParts.push(`
+      /* Hide native top-left Search Conversations button while keeping it mounted in the DOM
+         so clicking Search inside the app logo dropdown can invoke its React click handler directly. */
+      button[data-testid="sidebar-search-button"] {
+        display: none !important;
+      }
+
+      button[data-testid="${HEADER_NEW_CONVO_TEST_ID}"] {
         -webkit-app-region: no-drag !important;
         position: relative;
       }
@@ -5433,6 +6517,90 @@
       `);
     }
 
+    if (isFeatureEnabled('automationsLayoutFix')) {
+      cssParts.push(`
+      /* 7. Restore grid layout on Automations group headers ('Scheduled', 'Next run', 'Last run')
+         where compiled_tailwind.css omits '@min-[640px]/automation-list:grid'. */
+      @container automation-list (width >= 640px) {
+        [data-testid="sidecar-list"] [data-testid="automation-group"][class*="/automation-list:grid"] {
+          display: grid !important;
+        }
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('contextUsageIndicator')) {
+      cssParts.push(`
+      /* Widen Antigravity 2.38.0+ native icon-only context-usage-indicator button into a clean pill
+         when our live percentage label span is attached next to its SVG ring. */
+      button[data-testid="context-usage-indicator"]:has([data-agy-cw-native-label="true"]) {
+        width: auto !important;
+        min-width: auto !important;
+        height: 24px !important;
+        padding-left: 8px !important;
+        padding-right: 8px !important;
+        gap: 4px !important;
+        border-radius: 6px !important;
+        font-size: 12px !important;
+        line-height: 16px !important;
+        font-weight: 500 !important;
+        font-variant-numeric: tabular-nums !important;
+      }
+      button[data-testid="context-usage-indicator"] [data-agy-cw-native-label="true"] {
+        pointer-events: none;
+        white-space: nowrap;
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('exactScheduleRunNow')) {
+      cssParts.push(`
+      /* Custom Run Now button styles for exact_schedule.py sidecars */
+      @keyframes agy-exact-run-spin {
+        0% { transform: rotate(0deg); }
+        100% { transform: rotate(360deg); }
+      }
+      .agy-exact-run-spinner {
+        animation: agy-exact-run-spin 0.75s linear infinite;
+      }
+      [data-testid="sidecar-row"]:has([data-testid="${EXACT_RUN_NOW_ROW_TEST_ID}"]) > span:last-child {
+        min-width: max-content;
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('performanceMode')) {
+      cssParts.push(`
+      /* 8. Optional performance mode: strip expensive 20px-40px backdrop-filter blur and ambient
+         animations inside Antigravity while keeping glass surfaces solid via var(--card). */
+      body[data-agy-theme] .surface-glass,
+      body[data-agy-theme] .surface-composer > .surface-composer-card,
+      body[data-agy-theme] .agy-fastpick.surface-glass,
+      body[data-agy-theme] .quick-input-widget.surface-glass,
+      body[data-agy-theme].dark .surface-composer > .surface-composer-card {
+        background: var(--card) !important;
+        -webkit-backdrop-filter: none !important;
+        backdrop-filter: none !important;
+      }
+      .surface-glass,
+      .agy-overlay,
+      [class*="backdrop-blur"] {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+      }
+      [data-testid="status-unread-dot"] > div:first-child,
+      [class*="animate-pulse"],
+      [class*="skeleton"],
+      .skeleton-shimmer,
+      .animate-shimmer-text {
+        animation: none !important;
+      }
+      html, body, * {
+        scroll-behavior: auto !important;
+      }
+      `);
+    }
+
     if (cssParts.length === 0) {
       return;
     }
@@ -5452,12 +6620,26 @@
   }
 
   /**
-   * Returns the inner HTML for the unified hamburger toggle button using Antigravity's native
-   * `MenuIcon` (`yya` from `pAa` in `f_000004`, `viewBox="0 -960 960 960"`, `18x18`, `fill="currentColor"`).
+   * Returns the inner HTML for the sidebar visibility toggle button using Antigravity's native
+   * Material Symbols `VisibilityOffIcon` (`zSa`, slashed eye when items are hidden) and
+   * `VisibilityIcon` (`ySa`, open eye when items are visible) from Antigravity 2.37.0.
    */
-  function getToggleIconSvg() {
-    const menuIconPath = 'M140-254.62v-60H820v60H140ZM140-450v-60H820v60H140Zm0-195.38v-60H820v60H140Z';
-    return wrapNativeMaterialIcon(menuIconPath);
+  function getToggleIconSvg(collapsed) {
+    const visibilityOffIconPath =
+      'M630.92-441.08L586-486q9-49.69-28.35-89.35T466-606l-44.92-44.92q13.54-6.08 27.77-9.12T480-663.08q68.08,0 115.58,47.5T643.08-500q0,16.92-3.04,31.54t-9.12,27.38ZM758.15-316.62L714-358q38-29 67.5-63.5T832-500Q782-601 688.5-660.5T480-720q-29,0-57,4t-55,12l-46.61-46.61q37.92-15.08 77.46-22.23T480-780q140.61,0 253.61,77.54T898.46-500q-22.23,53.61-57.42,100.08t-82.88,83.31ZM790.46-85.23L628.62-245.85q-30.77,11.38-68.19,18.62T480-220q-141,0-253.61-77.54T61.54-500q22.15-53 57.23-98.88T196-678.46l-110.77-112l42.15-42.15L832.61-127.39L790.46-85.23ZM238.16-636.31q-31.69,25.23-61.65,60.65T128-500q50,101 143.5,160.5T480-280q27.31,0 54.39-4.62t45.92-9.54L529.69-346q-10.23,4.15-23.69,6.62t-26,2.46q-68.08,0-115.58-47.5T316.92-500q0-12.15 2.46-25.42T326-549.69l-87.85-86.62ZM541-531ZM409.23-465.23Z';
+    const visibilityIconPath =
+      'M595.58-384.51q47.5-47.59 47.5-115.58T595.49-615.58t-115.58-47.5T364.42-615.49t-47.5,115.58t47.59,115.49t115.58,47.5t115.49-47.59ZM403.5-423.5Q372-455 372-500t31.5-76.5T480-608t76.5,31.5T588-500t-31.5,76.5T480-392t-76.5-31.5ZM228.62-296.12Q115.16-372.23 61.54-500q53.62-127.77 167.02-203.88T479.95-780t251.44,76.11T898.46-500Q844.84-372.23 731.44-296.12T480.05-220T228.62-296.12ZM480-500ZM687.5-339.5Q782-399 832-500Q782-601 687.5-660.5T480-720T272.5-660.5T128-500q50,101 144.5,160.5T480-280t207.5-59.5Z';
+    return wrapNativeMaterialIcon(collapsed ? visibilityOffIconPath : visibilityIconPath);
+  }
+
+  /**
+   * Returns the inner HTML for the top-header New Conversation button using Antigravity's native
+   * `ChatAddOnIcon` (`hOa`, the exact `chat_add_on` icon mapped to `openNewConversation`).
+   */
+  function getNewConversationIconSvg() {
+    const chatAddOnIconPath =
+      'M130-184.23V-757.69q0-29.83 21.24-51.07T202.31-830H677.69q29.83,0 51.07,21.24T750-757.69v199.54q-7.5-1.23-15-1.54T720-560t-15,0.31t-15,1.54V-757.69q0-5.39-3.46-8.85T677.69-770H202.31q-5.39,0-8.85,3.46T190-757.69V-350H481.85q-1.23,7.5-1.54,15T480-320t0.31,15t1.54,15H235.77L130-184.23ZM282.31-610H597.69v-60H282.31v60Zm0,160H477.69v-60H282.31v60ZM690-170V-290H570v-60H690V-470h60v120H870v60H750v120H690ZM190-350V-757.69q0-5.39 0-8.85t0-3.46t0,3.46t0,8.85v199.54q0,30.77 0,86T190-350Z';
+    return wrapNativeMaterialIcon(chatAddOnIconPath);
   }
 
   /**
@@ -5471,8 +6653,29 @@
   }
 
   /**
+   * Syncs `data-agy-logo-menu="true"` on `<html>` when Antigravity's `windows-titlebar-redesign`
+   * (`[data-testid="app-logo-menu-trigger"]`) is active so legacy top-bar CSS overrides stay inactive.
+   */
+  function syncLogoMenuAttribute(doc) {
+    if (!doc || !doc.documentElement) return false;
+    if (doc.querySelector('[data-testid="app-logo-menu-trigger"]')) {
+      if (doc.documentElement.getAttribute(ATTR_LOGO_MENU) !== 'true') {
+        doc.documentElement.setAttribute(ATTR_LOGO_MENU, 'true');
+      }
+      return true;
+    }
+    if (doc.querySelector('[data-testid="title-menu-bar"]')) {
+      if (doc.documentElement.hasAttribute(ATTR_LOGO_MENU)) {
+        doc.documentElement.removeAttribute(ATTR_LOGO_MENU);
+      }
+      return false;
+    }
+    return doc.documentElement.getAttribute(ATTR_LOGO_MENU) === 'true';
+  }
+
+  /**
    * Fallback structural tagger for:
-   * 1. The 35px top menu bar wrapper
+   * 1. The legacy 30px/35px top menu bar wrapper (skipped when `app-logo-menu-trigger` is active)
    * 2. The bottom Settings footer wrapper and divider in the sidebar
    * 3. The 3-item sidebar navigation block
    */
@@ -5480,25 +6683,49 @@
     const doc = g.document;
     if (!doc) return;
 
-    // 1. Tag the 35px wrapper around `[data-testid="title-menu-bar"]`
-    const titleMenuBar = doc.querySelector('[data-testid="title-menu-bar"]');
+    const hasLogoMenu = syncLogoMenuAttribute(doc);
+
+    // 1. Tag the outer 30px/35px top-bar wrapper in `.agy-shell` around `[data-testid="title-menu-bar"]`
+    //    (in Antigravity 2.35.0+, `title-menu-bar` is wrapped in `div.flex-1.min-w-0` inside `.agy-shell > div.shrink-0`).
+    const titleMenuBar = !hasLogoMenu ? doc.querySelector('[data-testid="title-menu-bar"]') : null;
     if (titleMenuBar && titleMenuBar.parentElement) {
-      const topWrapper = titleMenuBar.parentElement;
+      let topWrapper = titleMenuBar.parentElement;
+      if (
+        topWrapper.parentElement &&
+        topWrapper.parentElement.classList &&
+        topWrapper.parentElement.classList.contains('shrink-0') &&
+        (!topWrapper.parentElement.parentElement ||
+          !topWrapper.parentElement.parentElement.classList ||
+          topWrapper.parentElement.parentElement.classList.contains('agy-shell'))
+      ) {
+        topWrapper = topWrapper.parentElement;
+      }
       if (topWrapper.getAttribute(ATTR_TOPBAR_WRAPPER) !== 'true') {
         topWrapper.setAttribute(ATTR_TOPBAR_WRAPPER, 'true');
       }
     }
 
-    // 2. Tag the bottom Settings footer container and its preceding divider in the sidebar
-    const settingsBtn = doc.querySelector('[role="navigation"][aria-label="Sidebar"] [data-testid="settings-button"]');
+    // 2. Tag the bottom Settings footer container and its preceding divider in the sidebar.
+    //    Walk up to the direct child of Sidebar so 2.35.0+'s optional inner flex wrapper is handled cleanly.
+    const sidebarNav = doc.querySelector('[role="navigation"][aria-label="Sidebar"]');
+    const settingsBtn = sidebarNav
+      ? sidebarNav.querySelector('[data-testid="settings-button"]')
+      : doc.querySelector('[role="navigation"][aria-label="Sidebar"] [data-testid="settings-button"]');
     if (settingsBtn && settingsBtn.parentElement) {
-      const footerContainer = settingsBtn.parentElement;
-      if (footerContainer.getAttribute(ATTR_SETTINGS_FOOTER) !== 'true') {
-        footerContainer.setAttribute(ATTR_SETTINGS_FOOTER, 'true');
+      let footerContainer = settingsBtn.parentElement;
+      if (sidebarNav) {
+        while (footerContainer && footerContainer.parentElement && footerContainer.parentElement !== sidebarNav) {
+          footerContainer = footerContainer.parentElement;
+        }
       }
-      const prevDivider = footerContainer.previousElementSibling;
-      if (prevDivider && prevDivider.classList.contains('h-px') && prevDivider.getAttribute(ATTR_SETTINGS_FOOTER) !== 'true') {
-        prevDivider.setAttribute(ATTR_SETTINGS_FOOTER, 'true');
+      if (footerContainer && footerContainer !== sidebarNav) {
+        if (footerContainer.getAttribute(ATTR_SETTINGS_FOOTER) !== 'true') {
+          footerContainer.setAttribute(ATTR_SETTINGS_FOOTER, 'true');
+        }
+        const prevDivider = footerContainer.previousElementSibling;
+        if (prevDivider && prevDivider.classList.contains('h-px') && prevDivider.getAttribute(ATTR_SETTINGS_FOOTER) !== 'true') {
+          prevDivider.setAttribute(ATTR_SETTINGS_FOOTER, 'true');
+        }
       }
     }
 
@@ -5543,10 +6770,20 @@
       doc.body.appendChild(tooltip);
     }
 
+    const isMac = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
     if (kind === 'settings') {
-      tooltip.innerHTML = `<span>Settings</span><span class="agy-tt-kbd">Ctrl+,</span>`;
+      tooltip.innerHTML = `<span>Settings</span><span class="agy-tt-kbd">${isMac ? 'Cmd+,' : 'Ctrl+,'}</span>`;
+    } else if (kind === 'new-conversation') {
+      tooltip.innerHTML = `<span>New Conversation</span><span class="agy-tt-kbd">${isMac ? 'Cmd+N' : 'Ctrl+N'}</span>`;
     } else {
-      const label = isCollapsed ? 'Show Menus' : 'Hide Menus';
+      const hasLogoMenu = doc.documentElement?.getAttribute(ATTR_LOGO_MENU) === 'true';
+      const label = hasLogoMenu
+        ? isCollapsed
+          ? 'Show Sidebar Menu'
+          : 'Hide Sidebar Menu'
+        : isCollapsed
+          ? 'Show Menus'
+          : 'Hide Menus';
       tooltip.innerHTML = `<span>${label}</span><span class="agy-tt-kbd">Ctrl+Alt+${SHORTCUT_KEY.toUpperCase()}</span>`;
     }
 
@@ -5584,26 +6821,44 @@
     const doc = g.document;
     if (!doc) return;
 
-    // 1. Update unified hamburger menu toggle button(s)
+    // 1. Update sidebar visibility eye toggle button(s)
     const toggleButtons = doc.querySelectorAll(`button[data-testid="${TOGGLE_TEST_ID}"]`);
     const collapsedStr = String(isCollapsed);
-    const label = isCollapsed
-      ? 'Show Top Bar and Sidebar Menu'
-      : 'Hide Top Bar and Sidebar Menu';
+    const hasLogoMenu = doc.documentElement?.getAttribute(ATTR_LOGO_MENU) === 'true';
+    const label = hasLogoMenu
+      ? isCollapsed
+        ? 'Show Sidebar Menu'
+        : 'Hide Sidebar Menu'
+      : isCollapsed
+        ? 'Show Top Bar and Sidebar Menu'
+        : 'Hide Top Bar and Sidebar Menu';
 
     for (const btn of toggleButtons) {
-      if (btn.getAttribute('data-nav-collapsed') === collapsedStr && btn.childElementCount > 0) {
+      if (
+        btn.getAttribute('data-nav-collapsed') === collapsedStr &&
+        btn.getAttribute('aria-label') === label &&
+        btn.childElementCount > 0
+      ) {
         continue;
       }
       btn.setAttribute('aria-label', label);
       btn.setAttribute('aria-expanded', String(!isCollapsed));
       btn.setAttribute('data-nav-collapsed', collapsedStr);
-      if (btn.childElementCount === 0) {
-        btn.innerHTML = getToggleIconSvg();
-      }
+      // Always refresh the SVG when state changes so the eye icon flips between VisibilityOff and Visibility.
+      btn.innerHTML = getToggleIconSvg(isCollapsed);
     }
 
-    // 2. Ensure top-header Settings button(s) have their icon and ARIA label
+    // 2. Ensure top-header New Conversation button(s) have their native ChatAddOn icon and ARIA label
+    const newConvoButtons = doc.querySelectorAll(`button[data-testid="${HEADER_NEW_CONVO_TEST_ID}"]`);
+    for (const btn of newConvoButtons) {
+      if (btn.childElementCount > 0) {
+        continue;
+      }
+      btn.setAttribute('aria-label', 'New Conversation');
+      btn.innerHTML = getNewConversationIconSvg();
+    }
+
+    // 3. Ensure top-header Settings button(s) have their icon and ARIA label
     const settingsButtons = doc.querySelectorAll(`button[data-testid="${HEADER_SETTINGS_TEST_ID}"]`);
     for (const btn of settingsButtons) {
       if (btn.childElementCount > 0) {
@@ -5724,41 +6979,247 @@
   }
 
   /**
-   * Mounts both `[data-testid="sidebar-nav-collapse-toggle"]` (hamburger menu) and
+   * Mounts `[data-testid="header-new-conversation-button"]`,
+   * `[data-testid="sidebar-nav-collapse-toggle"]` (visibility eye toggle), and/or
    * `[data-testid="header-settings-button"]` (Settings gear icon) inside the top-left
-   * header button container (`div.flex.items-center.gap-1`).
+   * header button container (`div.flex.items-center`) based on active feature toggles.
    */
   function ensureButtonsInContainer(container, referenceButton) {
+    const wantNewConvo = isFeatureEnabled('swapSearchAndNewConversation');
+    const wantToggle = isFeatureEnabled('sidebarNavCollapse');
+    const wantSettings = isFeatureEnabled('headerSettings');
+
+    let newConvoBtn = container.querySelector(`button[data-testid="${HEADER_NEW_CONVO_TEST_ID}"]`);
+    if (wantNewConvo) {
+      if (!newConvoBtn) {
+        newConvoBtn = createHeaderIconButton(
+          referenceButton,
+          HEADER_NEW_CONVO_TEST_ID,
+          openNewConversationFromHeader,
+          'new-conversation'
+        );
+        container.appendChild(newConvoBtn);
+      }
+    } else if (newConvoBtn) {
+      newConvoBtn.remove();
+      newConvoBtn = null;
+    }
+
     let toggleBtn = container.querySelector(`button[data-testid="${TOGGLE_TEST_ID}"]`);
-    if (!toggleBtn) {
-      toggleBtn = createHeaderIconButton(referenceButton, TOGGLE_TEST_ID, toggleSidebarNav, 'toggle');
-      container.appendChild(toggleBtn);
+    if (wantToggle) {
+      if (!toggleBtn) {
+        toggleBtn = createHeaderIconButton(referenceButton, TOGGLE_TEST_ID, toggleSidebarNav, 'toggle');
+        container.appendChild(toggleBtn);
+      }
+    } else if (toggleBtn) {
+      toggleBtn.remove();
+      toggleBtn = null;
     }
 
     let settingsBtn = container.querySelector(`button[data-testid="${HEADER_SETTINGS_TEST_ID}"]`);
-    if (!settingsBtn) {
-      settingsBtn = createHeaderIconButton(referenceButton, HEADER_SETTINGS_TEST_ID, openSettingsFromHeader, 'settings');
-      container.appendChild(settingsBtn);
+    if (wantSettings) {
+      if (!settingsBtn) {
+        settingsBtn = createHeaderIconButton(referenceButton, HEADER_SETTINGS_TEST_ID, openSettingsFromHeader, 'settings');
+        container.appendChild(settingsBtn);
+      }
+    } else if (settingsBtn) {
+      settingsBtn.remove();
+      settingsBtn = null;
     }
 
-    // Keep the pair at the far right of the button cluster in deterministic order:
-    // [Search] -> [Hamburger Menu (toggle)] -> [Settings (gear)]
-    if (toggleBtn.nextElementSibling !== settingsBtn || container.lastElementChild !== settingsBtn) {
-      container.appendChild(toggleBtn);
-      container.appendChild(settingsBtn);
+    // Keep enabled custom buttons at the far right of the button cluster in deterministic order:
+    // [Sidebar Toggle] -> [New Conversation] -> [Visibility Eye Toggle] -> [Settings (gear)]
+    const orderedButtons = [];
+    if (newConvoBtn) orderedButtons.push(newConvoBtn);
+    if (toggleBtn) orderedButtons.push(toggleBtn);
+    if (settingsBtn) orderedButtons.push(settingsBtn);
+
+    let needsReorder = false;
+    if (orderedButtons.length > 0) {
+      let cursor = container.lastElementChild;
+      for (let i = orderedButtons.length - 1; i >= 0; i--) {
+        if (cursor !== orderedButtons[i]) {
+          needsReorder = true;
+          break;
+        }
+        cursor = cursor ? cursor.previousElementSibling : null;
+      }
     }
+    if (needsReorder) {
+      for (const btn of orderedButtons) {
+        container.appendChild(btn);
+      }
+    }
+  }
+
+  let lastChangelogOpenTs = 0;
+  let lastNewConvoOpenTs = 0;
+  let lastSearchOpenTs = 0;
+
+  /**
+   * Dispatches `Escape` to dismiss an open Base UI (`app-logo-menu`) or legacy `Z4` dropdown menu.
+   */
+  function closeOpenAppMenus(doc) {
+    if (!doc) return;
+    const escEvt = new g.KeyboardEvent('keydown', {
+      key: 'Escape',
+      code: 'Escape',
+      bubbles: true,
+      cancelable: true
+    });
+    if (doc.activeElement && typeof doc.activeElement.dispatchEvent === 'function') {
+      doc.activeElement.dispatchEvent(escEvt);
+    }
+    doc.dispatchEvent(
+      new g.KeyboardEvent('keydown', {
+        key: 'Escape',
+        code: 'Escape',
+        bubbles: true,
+        cancelable: true
+      })
+    );
+  }
+
+  /**
+   * Shared New Conversation trigger: clicks native `[data-testid="new-conversation-button"]`
+   * directly when mounted (works even when hidden by `sidebarNavCollapse`), and falls back
+   * to Antigravity's native `Ctrl+N` (`Cmd+N` on macOS) shortcut when the sidebar is unmounted.
+   */
+  function triggerNewConversation(doc, delayFallbackMs) {
+    if (!doc) return;
+    const nativeNewConvoBtn =
+      doc.querySelector('[data-testid="new-conversation-button"]') ||
+      doc.querySelector('[data-testid="app-icon-new-conversation-button"]');
+    if (nativeNewConvoBtn && typeof nativeNewConvoBtn.click === 'function') {
+      nativeNewConvoBtn.click();
+      return;
+    }
+
+    const isMac = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
+    const dispatchShortcut = () => {
+      try {
+        const keyEvt = new g.KeyboardEvent('keydown', {
+          key: 'n',
+          code: 'KeyN',
+          ctrlKey: !isMac,
+          metaKey: isMac,
+          bubbles: true,
+          cancelable: true
+        });
+        doc.dispatchEvent(keyEvt);
+      } catch {}
+    };
+
+    if (delayFallbackMs > 0) {
+      const scheduleFn = typeof g.setTimeout === 'function' ? g.setTimeout.bind(g) : setTimeout;
+      scheduleFn(dispatchShortcut, delayFallbackMs);
+    } else {
+      dispatchShortcut();
+    }
+  }
+
+  /**
+   * Starts a new conversation directly from `[data-testid="header-new-conversation-button"]`
+   * without dispatching synthetic `Escape` into an active conversation view.
+   */
+  function openNewConversationFromHeader(event) {
+    if (event) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    hideTooltip();
+    triggerNewConversation(g.document, 0);
+  }
+
+  /**
+   * Starts a new Antigravity conversation from the top-left app logo dropdown.
+   */
+  function openNewConversationFromMenu(event) {
+    if (event) {
+      if ((event.type === 'pointerdown' || event.type === 'mousedown') && typeof event.button === 'number' && event.button !== 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    const now = Date.now();
+    if (now - lastNewConvoOpenTs < 500) {
+      return;
+    }
+    lastNewConvoOpenTs = now;
+
+    const doc = g.document;
+    closeOpenAppMenus(doc);
+    triggerNewConversation(doc, 15);
+  }
+
+  /**
+   * Opens Antigravity's Conversation Search picker (`openConvoPicker`) from the top-left
+   * app logo dropdown: closes the menu first, then invokes the hidden native
+   * `[data-testid="sidebar-search-button"]` click handler (falling back to `Ctrl+K` / `Cmd+K`)
+   * after a 20ms tick so Base UI menu focus restoration never steals focus from the Search input.
+   */
+  function openSearchFromMenu(event) {
+    if (event) {
+      if ((event.type === 'pointerdown' || event.type === 'mousedown') && typeof event.button === 'number' && event.button !== 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    const now = Date.now();
+    if (now - lastSearchOpenTs < 500) {
+      return;
+    }
+    lastSearchOpenTs = now;
+
+    const doc = g.document;
+    closeOpenAppMenus(doc);
+    if (!doc) return;
+
+    const isMac = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
+    const scheduleFn = typeof g.setTimeout === 'function' ? g.setTimeout.bind(g) : setTimeout;
+    scheduleFn(() => {
+      const nativeSearchBtn = doc.querySelector('button[data-testid="sidebar-search-button"]');
+      if (nativeSearchBtn && typeof nativeSearchBtn.click === 'function') {
+        nativeSearchBtn.click();
+        return;
+      }
+      try {
+        const keyEvt = new g.KeyboardEvent('keydown', {
+          key: 'k',
+          code: 'KeyK',
+          ctrlKey: !isMac,
+          metaKey: isMac,
+          bubbles: true,
+          cancelable: true
+        });
+        doc.dispatchEvent(keyEvt);
+      } catch {}
+    }, 20);
   }
 
   /**
    * Opens the Antigravity Changelog page (`https://antigravity.google/docs/changelog`)
    * in the system browser using Antigravity's native `shell:open-external` IPC channel,
-   * and closes the open `Antigravity` title-menu-bar dropdown.
+   * and closes the open Antigravity logo menu or legacy title-menu-bar dropdown.
    */
   function openChangelogFromMenu(event) {
     if (event) {
+      // Ignore non-primary mouse buttons so right-click does not open the changelog.
+      if ((event.type === 'pointerdown' || event.type === 'mousedown') && typeof event.button === 'number' && event.button !== 0) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
     }
+    // Deduplicate rapid capture-phase pointerdown/mousedown/click pairs on Base UI portaled menus.
+    const now = Date.now();
+    if (now - lastChangelogOpenTs < 500) {
+      return;
+    }
+    lastChangelogOpenTs = now;
+
     if (ipcRenderer) {
       try {
         void ipcRenderer.invoke('shell:open-external', CHANGELOG_URL).catch(() => undefined);
@@ -5769,29 +7230,142 @@
       } catch {}
     }
 
-    // Close React's `Z4` dropdown menu, which listens for `Escape` on `document`.
-    const doc = g.document;
-    if (doc) {
-      doc.dispatchEvent(
-        new g.KeyboardEvent('keydown', {
-          key: 'Escape',
-          code: 'Escape',
-          bubbles: true,
-          cancelable: true
-        })
-      );
-    }
+    closeOpenAppMenus(g.document);
   }
 
   /**
-   * Injects a flush `Changelog` menu option directly below `Version X.Y.Z` inside the
-   * `Antigravity` dropdown, and enhances the `View` dropdown with a flush `Reload` (`Ctrl+R`)
-   * item plus shortcut labels (`Ctrl++`, `Ctrl+-`, `Ctrl+0`) on `Zoom In`, `Zoom Out`, and `Reset Zoom`.
+   * Creates a native-matched Base UI `Menu.Item` `<div role="menuitem">` for `[data-testid="app-logo-menu"]`,
+   * mirroring `data-highlighted` hover/focus states and capture-phase click handling so Base UI's
+   * outside-press dismissal never drops clicks.
+   */
+  function createAppLogoMenuItem(doc, label, referenceItem, attrName, testId, onActivate, shortcutHint) {
+    const item = doc.createElement('div');
+    item.setAttribute('role', 'menuitem');
+    item.setAttribute('tabindex', '0');
+    item.setAttribute(attrName, 'true');
+    if (testId) {
+      item.setAttribute('data-testid', testId);
+    }
+    item.className =
+      referenceItem && referenceItem.className
+        ? referenceItem.className
+        : 'agy-overlay-item group w-full pr-2 pl-2 text-left text-compact outline-none no-focus-ring select-none flex items-center rounded-md cursor-pointer h-7 text-secondary-foreground hover:bg-secondary hover:text-foreground data-[highlighted]:bg-secondary data-[highlighted]:text-foreground';
+    if (shortcutHint) {
+      const labelSpan = doc.createElement('span');
+      labelSpan.className = 'whitespace-nowrap';
+      labelSpan.textContent = label;
+      const hintSpan = doc.createElement('span');
+      hintSpan.className = 'ml-auto pl-4 whitespace-nowrap text-xs text-muted-foreground font-sans';
+      hintSpan.textContent = shortcutHint;
+      item.appendChild(labelSpan);
+      item.appendChild(hintSpan);
+    } else {
+      item.textContent = label;
+    }
+
+    const setHighlighted = (on) => {
+      if (on) {
+        item.setAttribute('data-highlighted', '');
+      } else {
+        item.removeAttribute('data-highlighted');
+      }
+    };
+    item.addEventListener('mouseenter', () => setHighlighted(true));
+    item.addEventListener('mouseleave', () => setHighlighted(false));
+    item.addEventListener('focus', () => setHighlighted(true));
+    item.addEventListener('blur', () => setHighlighted(false));
+
+    item.addEventListener('pointerdown', onActivate, true);
+    item.addEventListener('mousedown', onActivate, true);
+    item.addEventListener('click', onActivate, true);
+    item.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        onActivate(e);
+      }
+    });
+    return item;
+  }
+
+  /**
+   * Injects custom menu options into the redesigned app logo dropdown (`[data-testid="app-logo-menu"]`)
+   * and legacy `[data-testid="title-menu-bar"]` dropdowns:
+   * 1. `Search` (when `swapSearchAndNewConversation` is enabled) or `New Conversation` (when
+   *    `logoMenuNewConversation` is enabled without the swap) directly above `File` inside
+   *    `[data-testid="app-logo-menu"]`.
+   * 2. `Changelog` directly below `Version X.Y.Z` inside `[data-testid="app-logo-menu"]` or legacy `Antigravity` menu.
+   * 3. Optional `View` menu enhancements on legacy builds when enabled.
    */
   function injectChangelogMenuItem() {
     const doc = g.document;
     if (!doc) return;
 
+    // 1. Redesigned top-left App Logo dropdown (`[data-testid="app-logo-menu"]`, portaled under document.body)
+    const logoMenu = doc.querySelector('[data-testid="app-logo-menu"]');
+    if (logoMenu) {
+      const menuItems = Array.from(logoMenu.querySelectorAll('[role="menuitem"]'));
+      const checkUpdatesItem =
+        menuItems.find((el) => (el.textContent || '').trim() === 'Check for Updates') ||
+        menuItems[menuItems.length - 1] ||
+        null;
+
+      // 1a. Inject `Search` (swapped from top-left header) or legacy `New Conversation` directly above `File`
+      const fileTrigger = logoMenu.querySelector('[data-testid="app-logo-menu-file-trigger"]');
+      if (isFeatureEnabled('swapSearchAndNewConversation')) {
+        if (fileTrigger && fileTrigger.parentElement && !logoMenu.querySelector(`[${ATTR_SEARCH_OPTION}="true"]`)) {
+          const isMac = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
+          const searchItem = createAppLogoMenuItem(
+            doc,
+            'Search',
+            checkUpdatesItem,
+            ATTR_SEARCH_OPTION,
+            LOGO_MENU_SEARCH_TEST_ID,
+            openSearchFromMenu,
+            isMac ? 'Cmd+K' : 'Ctrl+K'
+          );
+          fileTrigger.parentElement.insertBefore(searchItem, fileTrigger);
+        }
+      } else if (isFeatureEnabled('logoMenuNewConversation') && !logoMenu.querySelector(`[${ATTR_NEW_CONVO_OPTION}="true"]`)) {
+        if (fileTrigger && fileTrigger.parentElement) {
+          const newConvoItem = createAppLogoMenuItem(
+            doc,
+            'New Conversation',
+            checkUpdatesItem,
+            ATTR_NEW_CONVO_OPTION,
+            LOGO_MENU_NEW_CONVO_TEST_ID,
+            openNewConversationFromMenu
+          );
+          fileTrigger.parentElement.insertBefore(newConvoItem, fileTrigger);
+        }
+      }
+
+      // 1b. Inject `Changelog` directly below `Version X.Y.Z`
+      if (isFeatureEnabled('changelogMenuItem') && !logoMenu.querySelector(`[${ATTR_CHANGELOG_OPTION}="true"]`)) {
+        const presentationNodes = Array.from(logoMenu.querySelectorAll('[role="presentation"], div, span'));
+        const versionEl =
+          presentationNodes.find(
+            (el) => el.childElementCount === 0 && (el.textContent || '').trim().startsWith('Version ')
+          ) || null;
+
+        if (versionEl || checkUpdatesItem) {
+          const changelogItem = createAppLogoMenuItem(
+            doc,
+            'Changelog',
+            checkUpdatesItem,
+            ATTR_CHANGELOG_OPTION,
+            null,
+            openChangelogFromMenu
+          );
+
+          if (versionEl && versionEl.parentElement) {
+            versionEl.after(changelogItem);
+          } else if (checkUpdatesItem && checkUpdatesItem.parentElement) {
+            checkUpdatesItem.parentElement.insertBefore(changelogItem, checkUpdatesItem);
+          }
+        }
+      }
+    }
+
+    // 2. Legacy `[data-testid="title-menu-bar"]` dropdowns
     const menuBar = doc.querySelector('[data-testid="title-menu-bar"]');
     if (!menuBar) return;
 
@@ -5799,11 +7373,11 @@
     for (const optBtn of options) {
       const text = optBtn.textContent ? optBtn.textContent.trim() : '';
 
-      // 1. Antigravity menu -> inject Changelog below Version X.Y.Z
-      if (isFeatureEnabled('changelogMenuItem') && text.startsWith('Version ')) {
+      // 1. Antigravity menu -> inject Search fallback at top and Changelog below Version X.Y.Z
+      if ((isFeatureEnabled('changelogMenuItem') || isFeatureEnabled('swapSearchAndNewConversation')) && text.startsWith('Version ')) {
         const versionRow = optBtn.parentElement;
         const dropdownMenu = versionRow ? versionRow.parentElement : null;
-        if (versionRow && dropdownMenu && !dropdownMenu.querySelector(`button[${ATTR_CHANGELOG_OPTION}="true"]`)) {
+        if (versionRow && dropdownMenu) {
           const siblingInteractiveBtn = Array.from(
             dropdownMenu.querySelectorAll('button[data-testid="title-menu-bar-option"]')
           ).find((b) => b !== optBtn && !b.className.includes('pointer-events-none'));
@@ -5812,17 +7386,34 @@
             ? siblingInteractiveBtn.className
             : 'w-full px-3 py-1.5 text-left text-sm transition-colors flex justify-between items-center duration-100 select-none outline-none cursor-default hover:bg-secondary';
 
-          const rowDiv = doc.createElement('div');
-          const changelogBtn = doc.createElement('button');
-          changelogBtn.type = 'button';
-          changelogBtn.setAttribute('data-testid', 'title-menu-bar-option');
-          changelogBtn.setAttribute(ATTR_CHANGELOG_OPTION, 'true');
-          changelogBtn.className = optionClasses;
-          changelogBtn.innerHTML = '<span>Changelog</span>';
-          changelogBtn.addEventListener('click', openChangelogFromMenu);
+          if (isFeatureEnabled('swapSearchAndNewConversation') && !dropdownMenu.querySelector(`button[${ATTR_SEARCH_OPTION}="true"]`)) {
+            const isMac = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
+            const searchRow = doc.createElement('div');
+            const searchBtn = doc.createElement('button');
+            searchBtn.type = 'button';
+            searchBtn.setAttribute('data-testid', 'title-menu-bar-option');
+            searchBtn.setAttribute(ATTR_SEARCH_OPTION, 'true');
+            searchBtn.className = optionClasses;
+            searchBtn.innerHTML =
+              `<span>Search</span><span class="agy-menu-kbd ml-4 text-xs text-muted-foreground font-sans">${isMac ? 'Cmd+K' : 'Ctrl+K'}</span>`;
+            searchBtn.addEventListener('click', openSearchFromMenu);
+            searchRow.appendChild(searchBtn);
+            dropdownMenu.insertBefore(searchRow, dropdownMenu.firstElementChild);
+          }
 
-          rowDiv.appendChild(changelogBtn);
-          versionRow.after(rowDiv);
+          if (isFeatureEnabled('changelogMenuItem') && !dropdownMenu.querySelector(`button[${ATTR_CHANGELOG_OPTION}="true"]`)) {
+            const rowDiv = doc.createElement('div');
+            const changelogBtn = doc.createElement('button');
+            changelogBtn.type = 'button';
+            changelogBtn.setAttribute('data-testid', 'title-menu-bar-option');
+            changelogBtn.setAttribute(ATTR_CHANGELOG_OPTION, 'true');
+            changelogBtn.className = optionClasses;
+            changelogBtn.innerHTML = '<span>Changelog</span>';
+            changelogBtn.addEventListener('click', openChangelogFromMenu);
+
+            rowDiv.appendChild(changelogBtn);
+            versionRow.after(rowDiv);
+          }
         }
       }
 
@@ -5869,6 +7460,664 @@
     }
   }
 
+  const PLAY_ARROW_OUTLINE_PATH =
+    'M340-236.16V-723.84L723.07-480L340-236.16ZM400-480Zm0,134L610.77-480L400-614v268Z';
+  const PLAY_ARROW_FILL_PATH = 'M340-236.16V-723.84L723.07-480L340-236.16Z';
+  const CHECK_ICON_PATH = 'M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z';
+  const ERROR_ICON_PATH =
+    'M480-280q17 0 28.5-11.5T520-320q0-17-11.5-28.5T480-360q-17 0-28.5 11.5T440-320q0 17 11.5 28.5T480-280Zm-40-160h80v-240h-80v240Zm40 360q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Z';
+
+  const exactScheduleSupportCache = new Map();
+  const exactScheduleStateMap = new Map();
+  const exactScheduleLastTriggerTs = new Map();
+  let lastClickedSidecarKebabId = null;
+
+  /**
+   * Computes the next exact run Date from `scheduleConfig` (`scheduleHours`, `minute`, `second`,
+   * `utcOffsetHours`) matching `exact_schedule.py`'s zero-jitter wall-clock boundary math.
+   */
+  function computeNextExactRunDate(scheduleConfig, nowDate) {
+    if (!scheduleConfig || !Array.isArray(scheduleConfig.scheduleHours) || scheduleConfig.scheduleHours.length === 0) {
+      return null;
+    }
+    const now = nowDate || new Date();
+    const offsetMs = (Number(scheduleConfig.utcOffsetHours) || 0) * 3600000;
+    const shiftedNowMs = now.getTime() + offsetMs;
+    const shiftedNow = new Date(shiftedNowMs);
+    const minute = Number(scheduleConfig.minute) || 0;
+    const second = Number(scheduleConfig.second) || 0;
+    const hours = Array.from(new Set(scheduleConfig.scheduleHours.map((h) => Number(h))))
+      .filter((h) => Number.isInteger(h) && h >= 0 && h <= 23)
+      .sort((a, b) => a - b);
+    if (hours.length === 0) return null;
+
+    const baseY = shiftedNow.getUTCFullYear();
+    const baseM = shiftedNow.getUTCMonth();
+    const baseD = shiftedNow.getUTCDate();
+    for (let dayDelta = 0; dayDelta <= 1; dayDelta++) {
+      for (const hr of hours) {
+        const candShiftedMs = Date.UTC(baseY, baseM, baseD + dayDelta, hr, minute, second);
+        if (candShiftedMs > shiftedNowMs) {
+          return new Date(candShiftedMs - offsetMs);
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Formats a Date identically to Antigravity's native Automations `myd()` formatter
+   * (`Today 4:00 PM`, `Tomorrow 12:00 AM`, `Yesterday 12:10 PM`, `Thu 4:00 PM`, or `Nov 26`).
+   */
+  function formatAutomationDateLikeNative(targetDate, nowDate) {
+    if (!targetDate || isNaN(targetDate.getTime())) return '';
+    const now = nowDate || new Date();
+    const h24 = targetDate.getHours();
+    const m = targetDate.getMinutes();
+    const ampm = h24 >= 12 ? 'PM' : 'AM';
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    const timeStr = `${h12}:${String(m).padStart(2, '0')} ${ampm}`;
+
+    const dayStart = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const dayDiff = Math.round((dayStart(targetDate) - dayStart(now)) / 86400000);
+    if (dayDiff === 0) return `Today ${timeStr}`;
+    if (dayDiff === 1) return `Tomorrow ${timeStr}`;
+    if (dayDiff === -1) return `Yesterday ${timeStr}`;
+    if (Math.abs(dayDiff) < 7) {
+      const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      return `${days[targetDate.getDay()]} ${timeStr}`;
+    }
+    return targetDate.toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      year: targetDate.getFullYear() !== now.getFullYear() ? 'numeric' : undefined
+    });
+  }
+
+  function formatExactScheduleMetaLabel(scheduleConfig) {
+    if (!scheduleConfig || !Array.isArray(scheduleConfig.scheduleHours) || scheduleConfig.scheduleHours.length === 0) {
+      return 'Exact schedule';
+    }
+    const hours = Array.from(new Set(scheduleConfig.scheduleHours.map((h) => Number(h)))).sort((a, b) => a - b);
+    if (hours.length >= 2) {
+      const step = hours[1] - hours[0];
+      const uniform =
+        step > 0 &&
+        24 % step === 0 &&
+        hours.length === 24 / step &&
+        hours.every((h, idx) => h === hours[0] + idx * step);
+      if (uniform) {
+        return `Every ${step} ${step === 1 ? 'hour' : 'hours'} (exact)`;
+      }
+    }
+    const minStr = String(Number(scheduleConfig.minute) || 0).padStart(2, '0');
+    return `Exact at ${hours.map((h) => `${String(h).padStart(2, '0')}:${minStr}`).join(', ')}`;
+  }
+
+  function buildExactScheduleSvg(kind, sizePx) {
+    const sz = sizePx || 16;
+    if (kind === 'running') {
+      return (
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${sz}" height="${sz}" viewBox="0 0 16 16" fill="none" aria-hidden="true" class="agy-exact-run-spinner shrink-0">` +
+        `<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" class="opacity-25"></circle>` +
+        `<path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>` +
+        `</svg>`
+      );
+    }
+    if (kind === 'success') {
+      return `<svg xmlns="http://www.w3.org/2000/svg" width="${sz}" height="${sz}" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" class="shrink-0 text-green-500"><path d="${CHECK_ICON_PATH}"></path></svg>`;
+    }
+    if (kind === 'error') {
+      return `<svg xmlns="http://www.w3.org/2000/svg" width="${sz}" height="${sz}" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" class="shrink-0 text-red-500"><path d="${ERROR_ICON_PATH}"></path></svg>`;
+    }
+    const pathData = kind === 'fill' ? PLAY_ARROW_FILL_PATH : PLAY_ARROW_OUTLINE_PATH;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${sz}" height="${sz}" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" class="shrink-0"><path d="${pathData}"></path></svg>`;
+  }
+
+  /**
+   * Queries the main process (with a 10s cache) to check whether `sidecarId` runs `exact_schedule.py`.
+   * Returns the cached boolean immediately if fresh, or `null` while an async lookup is in flight.
+   */
+  function getExactScheduleInfo(sidecarId) {
+    if (!sidecarId || !ipcRenderer || typeof ipcRenderer.invoke !== 'function') {
+      return { supported: false, pending: false };
+    }
+    const now = Date.now();
+    const cached = exactScheduleSupportCache.get(sidecarId);
+    if (cached && now - cached.ts < 10000 && !cached.pending) {
+      return cached;
+    }
+    if (cached && cached.pending) {
+      return cached;
+    }
+    const prevSupported = cached ? cached.supported : false;
+    const pendingEntry = {
+      supported: prevSupported,
+      displayName: cached ? cached.displayName : sidecarId,
+      scheduleConfig: cached ? cached.scheduleConfig : null,
+      lastRunMs: cached ? cached.lastRunMs : null,
+      ts: now,
+      pending: true
+    };
+    exactScheduleSupportCache.set(sidecarId, pendingEntry);
+    void Promise.resolve(ipcRenderer.invoke(CHECK_EXACT_SCHEDULE_CHANNEL, { sidecarId }))
+      .then((res) => {
+        const supported = Boolean(res && res.ok && res.supported);
+        exactScheduleSupportCache.set(sidecarId, {
+          supported,
+          displayName: (res && res.displayName) || sidecarId,
+          scheduleConfig: (res && res.scheduleConfig) || null,
+          lastRunMs: res && typeof res.lastRunMs === 'number' ? res.lastRunMs : null,
+          ts: Date.now(),
+          pending: false
+        });
+        if (supported !== prevSupported || supported) {
+          g.requestAnimationFrame(() => mountExactScheduleRunNowUI());
+        }
+      })
+      .catch(() => {
+        exactScheduleSupportCache.set(sidecarId, {
+          supported: false,
+          scheduleConfig: null,
+          lastRunMs: null,
+          ts: Date.now(),
+          pending: false
+        });
+      });
+    return pendingEntry;
+  }
+
+  function getExactScheduleSupport(sidecarId) {
+    const info = getExactScheduleInfo(sidecarId);
+    if (info.supported) return true;
+    return info.pending ? null : false;
+  }
+
+  function getExactScheduleRunState(sidecarId) {
+    return exactScheduleStateMap.get(sidecarId) || { status: 'idle', message: '' };
+  }
+
+  function setExactScheduleRunState(sidecarId, status, message, resetDelayMs) {
+    const prev = exactScheduleStateMap.get(sidecarId);
+    if (prev && prev.timer) {
+      clearTimeout(prev.timer);
+    }
+    const entry = { status, message: message || '', timer: null };
+    if (resetDelayMs && resetDelayMs > 0) {
+      entry.timer = setTimeout(() => {
+        exactScheduleStateMap.delete(sidecarId);
+        mountExactScheduleRunNowUI();
+      }, resetDelayMs);
+    }
+    exactScheduleStateMap.set(sidecarId, entry);
+    mountExactScheduleRunNowUI();
+  }
+
+  /**
+   * Invokes the main-process `exact_schedule.py --trigger-now` runner for `sidecarId`
+   * (piping all stdout/stderr straight into the sidecar's live `sidecar.log`) and updates UI button state.
+   */
+  function triggerExactScheduleRunNow(sidecarId) {
+    if (!sidecarId || !ipcRenderer || typeof ipcRenderer.invoke !== 'function') return;
+    const now = Date.now();
+    const lastTs = exactScheduleLastTriggerTs.get(sidecarId) || 0;
+    if (now - lastTs < 600) return;
+    const cur = getExactScheduleRunState(sidecarId);
+    if (cur.status === 'running') return;
+    exactScheduleLastTriggerTs.set(sidecarId, now);
+
+    setExactScheduleRunState(sidecarId, 'running', 'Executing exact_schedule.py --trigger-now...', 0);
+    void Promise.resolve(ipcRenderer.invoke(RUN_EXACT_SCHEDULE_NOW_CHANNEL, { sidecarId }))
+      .then((res) => {
+        // Refresh cached metadata so Last run updates promptly after a successful launch.
+        exactScheduleSupportCache.delete(sidecarId);
+        if (res && res.ok) {
+          const msg = res.stdout || 'Launched conversation via exact_schedule.py; output sent to sidecar logs.';
+          setExactScheduleRunState(sidecarId, 'success', msg, 2400);
+        } else {
+          const errMsg = (res && (res.error || res.stderr)) || 'Failed to trigger exact_schedule.py';
+          setExactScheduleRunState(sidecarId, 'error', errMsg, 4000);
+        }
+      })
+      .catch((err) => {
+        const errMsg = String(err && err.message ? err.message : err);
+        setExactScheduleRunState(sidecarId, 'error', errMsg, 4000);
+      });
+  }
+
+  function isDetailSidecarEnabled(detailEl, sidecarId) {
+    const toggle = detailEl.querySelector('[data-testid="sidecar-detail-enable-toggle"]');
+    if (toggle) {
+      return toggle.getAttribute('aria-checked') === 'true';
+    }
+    const matchingRow = g.document?.querySelector(
+      `[data-testid="sidecar-row"][data-sidecar-id="${sidecarId}"]`
+    );
+    if (matchingRow && matchingRow.hasAttribute('data-enabled')) {
+      return matchingRow.getAttribute('data-enabled') !== 'false';
+    }
+    const statusParas = detailEl.querySelectorAll('p');
+    for (const p of statusParas) {
+      const txt = p.textContent ? p.textContent.trim() : '';
+      if (txt.startsWith('Paused.')) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Mounts native-styled custom `Run Now` controls across Antigravity's Automations / Schedule UI
+   * for any sidecar backed by `exact_schedule.py`:
+   * 1. Sidecar detail header (`[data-testid="sidecar-detail"]`) beside the 3-dot kebab button
+   * 2. Automations list rows (`[data-testid="sidecar-row"]`) in the row hover action cluster
+   * 3. Sidecar 3-dot dropdown menus (`[data-testid="sidecar-action-restart"]`) right above Restart
+   */
+  function mountExactScheduleRunNowUI() {
+    const doc = g.document;
+    if (!doc || !doc.body) return;
+
+    const hasAnyTarget = doc.querySelector(
+      '[data-testid="sidecar-detail"], [data-testid="sidecar-row"], [data-testid="sidecar-action-restart"]'
+    );
+    if (!hasAnyTarget) return;
+
+    // 1. Detail page header (`[data-testid="sidecar-detail"][data-sidecar-id]`)
+    const detailEls = doc.querySelectorAll('[data-testid="sidecar-detail"][data-sidecar-id]');
+    for (const detailEl of detailEls) {
+      const sidecarId = detailEl.getAttribute('data-sidecar-id');
+      const existingBtn = detailEl.querySelector(`button[data-testid="${EXACT_RUN_NOW_DETAIL_TEST_ID}"]`);
+      if (!sidecarId || detailEl.querySelector('[data-testid="sidecar-detail-run-now"]')) {
+        if (existingBtn) existingBtn.remove();
+        continue;
+      }
+
+      const supported = getExactScheduleSupport(sidecarId);
+      if (supported !== true) {
+        if (supported === false && existingBtn) existingBtn.remove();
+        continue;
+      }
+
+      const kebabBtn = detailEl.querySelector('[data-testid="sidecar-detail-kebab"]');
+      const actionBar = kebabBtn ? kebabBtn.parentElement : null;
+      if (!actionBar) continue;
+
+      const isCompact = !detailEl.querySelector('[data-testid="sidecar-detail-enable-toggle"]');
+      const isEnabled = isDetailSidecarEnabled(detailEl, sidecarId);
+      const runState = getExactScheduleRunState(sidecarId);
+      const isRunning = runState.status === 'running';
+
+      let btn = existingBtn;
+      if (!btn || btn.getAttribute('data-sidecar-id') !== sidecarId) {
+        if (btn) btn.remove();
+        btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('data-testid', EXACT_RUN_NOW_DETAIL_TEST_ID);
+        btn.setAttribute('data-sidecar-id', sidecarId);
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const sid = btn.getAttribute('data-sidecar-id');
+          if (!sid || btn.disabled) return;
+          triggerExactScheduleRunNow(sid);
+        });
+      }
+
+      const targetClass = isCompact
+        ? 'agy-button agy-button-sm inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 bg-secondary text-secondary-foreground hover:text-foreground border-none h-7 text-sm rounded-md gap-1.5 pl-1.5 pr-2 shrink-0'
+        : 'agy-button agy-button-md inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 bg-secondary text-secondary-foreground hover:text-foreground border-none h-8 text-base rounded-lg gap-1.5 pl-1.5 pr-2 shrink-0';
+      if (btn.className !== targetClass) {
+        btn.className = targetClass;
+      }
+
+      const shouldDisable = !isEnabled || isRunning;
+      if (btn.disabled !== shouldDisable) {
+        btn.disabled = shouldDisable;
+      }
+
+      const sig = `${runState.status}|${isCompact}`;
+      if (btn.getAttribute('data-run-sig') !== sig) {
+        btn.setAttribute('data-run-sig', sig);
+        const iconKind =
+          runState.status === 'running'
+            ? 'running'
+            : runState.status === 'success'
+              ? 'success'
+              : runState.status === 'error'
+                ? 'error'
+                : 'fill';
+        const label =
+          runState.status === 'running'
+            ? 'Running...'
+            : runState.status === 'success'
+              ? 'Triggered'
+              : runState.status === 'error'
+                ? 'Failed'
+                : 'Run Now';
+        btn.innerHTML = `<span class="shrink-0 flex items-center">${buildExactScheduleSvg(iconKind, 16)}</span><span>${label}</span>`;
+      }
+
+      const targetTitle = !isEnabled
+        ? 'Enable this automation before running'
+        : runState.message || 'Execute exact_schedule.py --trigger-now and send output to logs';
+      if (btn.title !== targetTitle) {
+        btn.title = targetTitle;
+        btn.setAttribute('aria-label', targetTitle);
+      }
+
+      const closeBtn = actionBar.querySelector('[data-testid="sidecar-detail-close"]');
+      if (closeBtn && closeBtn.parentElement === actionBar) {
+        if (btn.parentElement !== actionBar || btn.nextElementSibling !== closeBtn) {
+          actionBar.insertBefore(btn, closeBtn);
+        }
+      } else if (btn.parentElement !== actionBar || kebabBtn.nextElementSibling !== btn) {
+        kebabBtn.after(btn);
+      }
+    }
+
+    // 2. Automations list rows (`[data-testid="sidecar-row"][data-sidecar-id]`)
+    const rowEls = doc.querySelectorAll('[data-testid="sidecar-row"][data-sidecar-id]');
+    let liveTotalCount = 0;
+    let liveExactCount = 0;
+    const nowDate = new Date();
+    for (const rowEl of rowEls) {
+      const sidecarId = rowEl.getAttribute('data-sidecar-id');
+      const existingRowBtn = rowEl.querySelector(`button[data-testid="${EXACT_RUN_NOW_ROW_TEST_ID}"]`);
+      const isEnabled = rowEl.getAttribute('data-enabled') !== 'false';
+      const rowGroup = rowEl.getAttribute('data-group');
+      if (rowGroup === 'live') liveTotalCount++;
+
+      const info = sidecarId ? getExactScheduleInfo(sidecarId) : { supported: false, pending: false };
+      const supported = info.supported ? true : info.pending ? null : false;
+      if (rowGroup === 'live' && supported === true) liveExactCount++;
+
+      // Populate exact Next run, Last run, and schedule meta label on exact_schedule.py rows
+      if (supported === true && info.scheduleConfig) {
+        const nextRunEl = rowEl.querySelector('[data-testid="automation-next-run"]');
+        if (nextRunEl) {
+          if (isEnabled) {
+            const nextDt = computeNextExactRunDate(info.scheduleConfig, nowDate);
+            const nextStr = nextDt ? formatAutomationDateLikeNative(nextDt, nowDate) : '\u2014';
+            if (nextRunEl.textContent !== nextStr) {
+              nextRunEl.textContent = nextStr;
+            }
+            if (nextRunEl.className !== 'text-secondary-foreground') {
+              nextRunEl.className = 'text-secondary-foreground';
+            }
+            const nextTitle = nextDt
+              ? `Exact schedule (${info.scheduleConfig.timezoneName || 'local'}, zero jitter)`
+              : '';
+            if (nextRunEl.title !== nextTitle) {
+              nextRunEl.title = nextTitle;
+            }
+          }
+        }
+        const lastRunEl = rowEl.querySelector('[data-testid="automation-last-run"]');
+        if (lastRunEl && typeof info.lastRunMs === 'number' && info.lastRunMs > 0 && isEnabled) {
+          const lastStr = formatAutomationDateLikeNative(new Date(info.lastRunMs), nowDate);
+          if (lastStr) {
+            const innerSpan = lastRunEl.querySelector('span');
+            const targetSpan = innerSpan || lastRunEl;
+            if (!targetSpan.getAttribute('data-agy-orig-uptime') && targetSpan.textContent) {
+              targetSpan.setAttribute('data-agy-orig-uptime', targetSpan.textContent.trim());
+            }
+            const origUp = targetSpan.getAttribute('data-agy-orig-uptime') || '';
+            if (targetSpan.textContent !== lastStr) {
+              targetSpan.textContent = lastStr;
+            }
+            if (origUp && lastRunEl.title !== origUp) {
+              lastRunEl.title = origUp;
+            }
+          }
+        }
+        const nameEl = rowEl.querySelector('[data-testid="automation-name"]');
+        const metaRow = nameEl && nameEl.parentElement ? nameEl.parentElement.nextElementSibling : null;
+        if (metaRow) {
+          const firstMetaSpan = metaRow.querySelector('span') || metaRow;
+          const labelTxt = formatExactScheduleMetaLabel(info.scheduleConfig);
+          const curTxt = firstMetaSpan.textContent ? firstMetaSpan.textContent.trim() : '';
+          if ((curTxt === 'Always on' || firstMetaSpan.getAttribute('data-agy-exact-meta') === 'true') && curTxt !== labelTxt) {
+            firstMetaSpan.textContent = labelTxt;
+            firstMetaSpan.setAttribute('data-agy-exact-meta', 'true');
+          }
+        }
+      }
+
+      if (!sidecarId || !isEnabled || rowEl.querySelector('[data-testid="automation-run-now"]')) {
+        if (existingRowBtn) existingRowBtn.remove();
+        continue;
+      }
+
+      if (supported !== true) {
+        if (supported === false && existingRowBtn) existingRowBtn.remove();
+        continue;
+      }
+
+      const kebabBtn = rowEl.querySelector('[data-testid="sidecar-kebab"]');
+      const restartBtn = rowEl.querySelector('[data-testid="automation-restart"]');
+      const anchorBtn = restartBtn || kebabBtn;
+      const actionSpan = anchorBtn ? anchorBtn.parentElement : null;
+      if (!actionSpan) continue;
+
+      const runState = getExactScheduleRunState(sidecarId);
+      const isRunning = runState.status === 'running';
+
+      let btn = existingRowBtn;
+      if (!btn || btn.getAttribute('data-sidecar-id') !== sidecarId) {
+        if (btn) btn.remove();
+        btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('data-testid', EXACT_RUN_NOW_ROW_TEST_ID);
+        btn.setAttribute('data-row-action', 'true');
+        btn.setAttribute('data-sidecar-id', sidecarId);
+        btn.className =
+          'agy-button agy-button-icon inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 bg-transparent text-muted-foreground hover:text-foreground hover:bg-secondary focus-visible:text-foreground focus-visible:bg-secondary h-6 w-6 shrink-0 flex items-center justify-center rounded-md';
+        btn.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const sid = btn.getAttribute('data-sidecar-id');
+          if (!sid || btn.disabled) return;
+          triggerExactScheduleRunNow(sid);
+        });
+      }
+
+      if (btn.disabled !== isRunning) {
+        btn.disabled = isRunning;
+      }
+
+      if (btn.getAttribute('data-run-sig') !== runState.status) {
+        btn.setAttribute('data-run-sig', runState.status);
+        const iconKind =
+          runState.status === 'running'
+            ? 'running'
+            : runState.status === 'success'
+              ? 'success'
+              : runState.status === 'error'
+                ? 'error'
+                : 'outline';
+        btn.innerHTML = buildExactScheduleSvg(iconKind, runState.status === 'running' ? 14 : 18);
+      }
+
+      const targetTitle = runState.message || 'Run Now (exact_schedule.py --trigger-now)';
+      if (btn.title !== targetTitle) {
+        btn.title = targetTitle;
+        btn.setAttribute('aria-label', targetTitle);
+      }
+
+      if (btn.parentElement !== actionSpan || btn.nextElementSibling !== anchorBtn) {
+        actionSpan.insertBefore(btn, anchorBtn);
+      }
+    }
+
+    // 2b. Restore the `Next run` and `Last run` section column headers on the `live` group
+    //     header (`h2[data-testid="automation-group"][data-group="live"]`) whenever it contains
+    //     an `exact_schedule.py` automation, and display `Scheduled` when all live entries are
+    //     exact-schedule automations (matching native `Scheduled` group headline layout).
+    const liveGroupHeading = doc.querySelector('[data-testid="automation-group"][data-group="live"]');
+    if (liveGroupHeading) {
+      const injectedCols = liveGroupHeading.querySelectorAll('[data-agy-exact-col-header="true"]');
+      if (liveExactCount > 0) {
+        const titleWrap = liveGroupHeading.firstElementChild;
+        if (titleWrap) {
+          const textNode = titleWrap.firstChild;
+          if (liveExactCount === liveTotalCount) {
+            if (textNode && textNode.nodeType === 3 && textNode.nodeValue === 'Always on') {
+              textNode.nodeValue = 'Scheduled';
+              liveGroupHeading.setAttribute('data-agy-renamed-scheduled', 'true');
+            }
+          } else if (liveGroupHeading.getAttribute('data-agy-renamed-scheduled') === 'true') {
+            if (textNode && textNode.nodeType === 3 && textNode.nodeValue === 'Scheduled') {
+              textNode.nodeValue = 'Always on';
+            }
+            liveGroupHeading.removeAttribute('data-agy-renamed-scheduled');
+          }
+        }
+        if (injectedCols.length === 0) {
+          const nextCol = doc.createElement('span');
+          nextCol.setAttribute('data-agy-exact-col-header', 'true');
+          nextCol.className = 'hidden opacity-70 @min-[640px]/automation-list:inline';
+          nextCol.textContent = 'Next run';
+
+          const lastCol = doc.createElement('span');
+          lastCol.setAttribute('data-agy-exact-col-header', 'true');
+          lastCol.className = 'hidden opacity-70 @min-[640px]/automation-list:inline';
+          lastCol.textContent = 'Last run';
+
+          liveGroupHeading.appendChild(nextCol);
+          liveGroupHeading.appendChild(lastCol);
+        }
+      } else if (injectedCols.length > 0) {
+        for (const col of injectedCols) col.remove();
+        if (liveGroupHeading.getAttribute('data-agy-renamed-scheduled') === 'true') {
+          const titleWrap = liveGroupHeading.firstElementChild;
+          const textNode = titleWrap && titleWrap.firstChild;
+          if (textNode && textNode.nodeType === 3 && textNode.nodeValue === 'Scheduled') {
+            textNode.nodeValue = 'Always on';
+          }
+          liveGroupHeading.removeAttribute('data-agy-renamed-scheduled');
+        }
+      }
+    }
+
+    // 3. Open sidecar 3-dot dropdown menu (`[data-testid="sidecar-action-restart"]`)
+    const restartMenuItem = doc.querySelector('[data-testid="sidecar-action-restart"]');
+    if (restartMenuItem && restartMenuItem.parentElement) {
+      const menuPopup = restartMenuItem.parentElement;
+      const hasNativeMenuRunNow = Boolean(menuPopup.querySelector('[data-testid="sidecar-action-run-now"]'));
+      const existingMenuBtn = menuPopup.querySelector(`[data-testid="${EXACT_RUN_NOW_MENU_TEST_ID}"]`);
+      if (!hasNativeMenuRunNow) {
+        const activeDetail = doc.querySelector('[data-testid="sidecar-detail"][data-sidecar-id]');
+        const sidecarId =
+          lastClickedSidecarKebabId || (activeDetail && activeDetail.getAttribute('data-sidecar-id')) || '';
+        const supported = sidecarId ? getExactScheduleSupport(sidecarId) : false;
+
+        if (supported === true) {
+          const runState = getExactScheduleRunState(sidecarId);
+          const restartDisabled = Boolean(
+            restartMenuItem.disabled ||
+              restartMenuItem.getAttribute('aria-disabled') === 'true' ||
+              restartMenuItem.hasAttribute('data-disabled')
+          );
+          const isDisabled = restartDisabled || runState.status === 'running';
+
+          let item = existingMenuBtn;
+          if (!item || item.getAttribute('data-sidecar-id') !== sidecarId) {
+            if (item) item.remove();
+            item = doc.createElement(restartMenuItem.tagName.toLowerCase() === 'button' ? 'button' : 'div');
+            if (item.tagName === 'BUTTON') {
+              item.type = 'button';
+            } else {
+              item.setAttribute('role', 'menuitem');
+              item.tabIndex = -1;
+            }
+            item.setAttribute('data-testid', EXACT_RUN_NOW_MENU_TEST_ID);
+            item.setAttribute('data-sidecar-id', sidecarId);
+            item.className = (restartMenuItem.className || '')
+              .replace(/\bdata-\[disabled\]:[^\s]+/g, '')
+              .trim();
+            if (!item.className.includes('hover:bg-secondary')) {
+              item.className += ' hover:bg-secondary hover:text-foreground data-[highlighted]:bg-secondary data-[highlighted]:text-foreground';
+            }
+
+            const highlightItem = () => {
+              if (item.getAttribute('aria-disabled') === 'true') return;
+              for (const sib of menuPopup.querySelectorAll('[data-highlighted]')) {
+                if (sib !== item) sib.removeAttribute('data-highlighted');
+              }
+              item.setAttribute('data-highlighted', '');
+            };
+            const unhighlightItem = () => {
+              item.removeAttribute('data-highlighted');
+            };
+            item.addEventListener('pointerenter', highlightItem);
+            item.addEventListener('mouseenter', highlightItem);
+            item.addEventListener('pointerleave', unhighlightItem);
+            item.addEventListener('mouseleave', unhighlightItem);
+
+            const activate = (e) => {
+              if (e.type === 'pointerdown' || e.type === 'mousedown') {
+                if (typeof e.button === 'number' && e.button !== 0) return;
+              }
+              e.preventDefault();
+              e.stopPropagation();
+              if (typeof e.stopImmediatePropagation === 'function') {
+                e.stopImmediatePropagation();
+              }
+              if (item.getAttribute('aria-disabled') === 'true') return;
+              const sid = item.getAttribute('data-sidecar-id');
+              if (sid) {
+                triggerExactScheduleRunNow(sid);
+              }
+              doc.dispatchEvent(
+                new g.KeyboardEvent('keydown', {
+                  key: 'Escape',
+                  code: 'Escape',
+                  bubbles: true,
+                  cancelable: true
+                })
+              );
+            };
+            // Bind on pointerdown/mousedown as well as click so Base UI's Menu.Popup outside-press
+            // or blur dismissal never unmounts the item before the trigger fires.
+            item.addEventListener('pointerdown', activate, true);
+            item.addEventListener('mousedown', activate, true);
+            item.addEventListener('click', activate, true);
+            item.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter' || e.key === ' ') activate(e);
+            });
+          }
+
+          if (item.tagName === 'BUTTON') {
+            item.disabled = isDisabled;
+          }
+          item.setAttribute('aria-disabled', String(isDisabled));
+          if (isDisabled) {
+            item.setAttribute('data-disabled', '');
+            item.style.opacity = '0.5';
+            item.style.pointerEvents = 'none';
+          } else {
+            item.removeAttribute('data-disabled');
+            item.style.opacity = '';
+            item.style.pointerEvents = '';
+          }
+
+          if (item.getAttribute('data-run-sig') !== runState.status) {
+            item.setAttribute('data-run-sig', runState.status);
+            const iconKind = runState.status === 'running' ? 'running' : 'outline';
+            const label = runState.status === 'running' ? 'Running...' : 'Run Now';
+            item.innerHTML = `${buildExactScheduleSvg(iconKind, 16)}<span>${label}</span>`;
+          }
+
+          if (item.parentElement !== menuPopup || item.nextElementSibling !== restartMenuItem) {
+            menuPopup.insertBefore(item, restartMenuItem);
+          }
+        } else if (supported === false && existingMenuBtn) {
+          existingMenuBtn.remove();
+        }
+      } else if (existingMenuBtn) {
+        existingMenuBtn.remove();
+      }
+    }
+  }
+
   /**
    * Mounts the unified hamburger toggle button and the Settings gear button right next to
    * `[data-testid="sidebar-search-button"]`.
@@ -5879,15 +8128,28 @@
 
     ensureStylesInjected();
     ensureMainWorldBridgeInjected();
+    syncLogoMenuAttribute(doc);
 
     if (isFeatureEnabled('sidebarNavCollapse') || isFeatureEnabled('headerSettings')) {
       tagStructuralTargets();
     }
-    if (isFeatureEnabled('changelogMenuItem') || isFeatureEnabled('viewMenuEnhancements')) {
+    if (
+      isFeatureEnabled('changelogMenuItem') ||
+      isFeatureEnabled('viewMenuEnhancements') ||
+      isFeatureEnabled('logoMenuNewConversation') ||
+      isFeatureEnabled('swapSearchAndNewConversation')
+    ) {
       injectChangelogMenuItem();
     }
+    if (isFeatureEnabled('exactScheduleRunNow')) {
+      mountExactScheduleRunNowUI();
+    }
 
-    if (!isFeatureEnabled('sidebarNavCollapse') && !isFeatureEnabled('headerSettings')) {
+    if (
+      !isFeatureEnabled('sidebarNavCollapse') &&
+      !isFeatureEnabled('headerSettings') &&
+      !isFeatureEnabled('swapSearchAndNewConversation')
+    ) {
       return;
     }
 
@@ -5896,7 +8158,7 @@
       legacyBtn.remove();
     }
 
-    if (doc.documentElement.getAttribute(ATTR_COLLAPSED) !== String(isCollapsed)) {
+    if (isFeatureEnabled('sidebarNavCollapse') && doc.documentElement.getAttribute(ATTR_COLLAPSED) !== String(isCollapsed)) {
       doc.documentElement.setAttribute(ATTR_COLLAPSED, String(isCollapsed));
     }
 
@@ -5909,7 +8171,7 @@
         validContainers.add(container);
         ensureButtonsInContainer(container, searchBtn);
       }
-      for (const testId of [TOGGLE_TEST_ID, HEADER_SETTINGS_TEST_ID]) {
+      for (const testId of [HEADER_NEW_CONVO_TEST_ID, TOGGLE_TEST_ID, HEADER_SETTINGS_TEST_ID]) {
         for (const btn of doc.querySelectorAll(`button[data-testid="${testId}"]`)) {
           if (!btn.parentElement || !validContainers.has(btn.parentElement)) {
             btn.remove();
@@ -6134,7 +8396,7 @@
         const minimalCleanupKey = 'agy.minimalFlagsCleaned.v2';
         const CURATED_MOD_FLAGS = [
           ['enable-developer-mode', true],
-          ['enable-context-usage-indicator', false],
+          ['enable-context-usage-indicator', isFeatureEnabled('contextUsageIndicator')],
           ['enable-compact-slash-command', true],
           ['enable-resource-manager', true],
           ['enable-conversation-navigator', true],
@@ -6144,9 +8406,9 @@
           ['enable-aux-pane-redesign', true],
           ['enable-jetbox-terminal-v2', true],
           ['enable-bottom-terminal-panel', true],
-          ['enable-conversation-forking', true],
-          ['enable-fork-at-historical-step', true],
-          ['enable-fork-in-new-worktree', true],
+          ['enable-conversation-forking', isFeatureEnabled('conversationForking')],
+          ['enable-fork-at-historical-step', isFeatureEnabled('conversationForking')],
+          ['enable-fork-in-new-worktree', isFeatureEnabled('conversationForking')],
           ['enable-side-question-rework', true]
         ];
         ls.removeItem('agy.contextWindowLimit.v1');
@@ -6189,16 +8451,23 @@
         }
 
         if (isFeatureEnabled('curatedFeatureFlags')) {
-          const alreadyMigrated =
-            (diskItems && diskItems[migrationKey] === 'true') ||
-            ls.getItem(migrationKey) === 'true';
-          if (alreadyMigrated) {
-            ls.setItem(migrationKey, 'true');
-          } else {
-            ls.setItem(migrationKey, 'true');
-            if (current['enable-context-usage-indicator'] !== false) {
-              current['enable-context-usage-indicator'] = false;
-              changed = true;
+          if (!isFeatureEnabled('contextUsageIndicator')) {
+            const alreadyMigrated =
+              (diskItems && (diskItems[migrationKey] === 'true' || diskItems[migrationKey] === true)) ||
+              ls.getItem(migrationKey) === 'true';
+            if (alreadyMigrated) {
+              ls.setItem(migrationKey, 'true');
+            } else {
+              ls.setItem(migrationKey, 'true');
+              if (current['enable-context-usage-indicator'] !== false) {
+                current['enable-context-usage-indicator'] = false;
+                changed = true;
+              }
+            }
+            if (!diskItems || (diskItems[migrationKey] !== 'true' && diskItems[migrationKey] !== true)) {
+              diskUpdates[migrationKey] = 'true';
+              diskUpdates.contextUsageIndicatorEnabled = 'false';
+              hasDiskUpdates = true;
             }
           }
           for (const [k, v] of CURATED_MOD_FLAGS) {
@@ -6207,15 +8476,10 @@
               changed = true;
             }
           }
-          if (!diskItems || diskItems[migrationKey] !== 'true') {
-            diskUpdates[migrationKey] = 'true';
-            diskUpdates.contextUsageIndicatorEnabled = 'false';
-            hasDiskUpdates = true;
-          }
         } else {
           // Minimal mode: strip previously injected curated flags once so Antigravity uses its native defaults.
           const alreadyCleaned =
-            (diskItems && diskItems[minimalCleanupKey] === 'true') ||
+            (diskItems && (diskItems[minimalCleanupKey] === 'true' || diskItems[minimalCleanupKey] === true)) ||
             ls.getItem(minimalCleanupKey) === 'true';
           if (!alreadyCleaned) {
             ls.setItem(minimalCleanupKey, 'true');
@@ -6235,16 +8499,82 @@
                 changed = true;
               }
             }
-            if (!diskItems || diskItems[minimalCleanupKey] !== 'true') {
+            if (!diskItems || (diskItems[minimalCleanupKey] !== 'true' && diskItems[minimalCleanupKey] !== true)) {
               diskUpdates[minimalCleanupKey] = 'true';
               hasDiskUpdates = true;
             }
           }
         }
 
+        // Antigravity 2.38.0 removed the `enable-context-usage-indicator` custom flag and promoted
+        // the Context and Quota Indicator into a native Settings > Appearance toggle
+        // (`contextUsageIndicatorEnabled`). Strip any stale `enable-context-usage-indicator` override
+        // when `curatedFeatureFlags` is off, while keeping the one-time migration that flips
+        // `contextUsageIndicatorEnabled` on without overriding future manual user changes.
+        if (isFeatureEnabled('contextUsageIndicator')) {
+          if (!isFeatureEnabled('curatedFeatureFlags') && 'enable-context-usage-indicator' in current) {
+            delete current['enable-context-usage-indicator'];
+            changed = true;
+          }
+          const contextEnableMigrationKey = 'agy.contextIndicatorEnabled.v1';
+          const alreadyEnabledContext =
+            (diskItems && (diskItems[contextEnableMigrationKey] === 'true' || diskItems[contextEnableMigrationKey] === true)) ||
+            ls.getItem(contextEnableMigrationKey) === 'true';
+          if (!alreadyEnabledContext) {
+            ls.setItem(contextEnableMigrationKey, 'true');
+            ls.setItem('agy.contextIndicatorEnabled.pendingMainSync.v1', 'true');
+            if (ls.getItem('contextUsageIndicatorEnabled') === 'false') {
+              ls.setItem('contextUsageIndicatorEnabled', 'true');
+            }
+            diskUpdates[contextEnableMigrationKey] = 'true';
+            diskUpdates.contextUsageIndicatorEnabled = 'true';
+            hasDiskUpdates = true;
+          }
+        }
+
+        // Independently sync the 3 external conversation-forking flags when `conversationForking`
+        // is enabled without turning on the rest of `curatedFeatureFlags`, and cleanly strip them
+        // if toggled back off while `curatedFeatureFlags` is disabled.
+        const CONVERSATION_FORK_FLAGS = [
+          'enable-conversation-forking',
+          'enable-fork-at-historical-step',
+          'enable-fork-in-new-worktree'
+        ];
+        if (isFeatureEnabled('conversationForking')) {
+          for (const fk of CONVERSATION_FORK_FLAGS) {
+            if (current[fk] !== true) {
+              current[fk] = true;
+              changed = true;
+            }
+          }
+        } else if (!isFeatureEnabled('curatedFeatureFlags')) {
+          for (const fk of CONVERSATION_FORK_FLAGS) {
+            if (fk in current) {
+              delete current[fk];
+              changed = true;
+            }
+          }
+        }
+
+        // Independently sync `windows-titlebar-redesign` in customFlagOverrides when `windowsTitlebarRedesign`
+        // is enabled so dev-mode / Mendel override surfaces stay aligned with the FeatureManager patch.
+        if (isFeatureEnabled('windowsTitlebarRedesign')) {
+          if (current['windows-titlebar-redesign'] !== true) {
+            current['windows-titlebar-redesign'] = true;
+            changed = true;
+          }
+        } else if (!isFeatureEnabled('curatedFeatureFlags')) {
+          if ('windows-titlebar-redesign' in current) {
+            delete current['windows-titlebar-redesign'];
+            changed = true;
+          }
+        }
+
         const serializedFlags = JSON.stringify(current);
-        if (changed) {
+        if (changed || ls.getItem(storageKey) !== serializedFlags) {
           ls.setItem(storageKey, serializedFlags);
+        }
+        if (changed) {
           try {
             const targetEvtHost =
               (g.window && typeof g.window.dispatchEvent === 'function' && g.window) ||
@@ -6285,19 +8615,136 @@
       syncWithMainProcessStorage();
     }
 
-    let rafPending = false;
+    const PRELOAD_MOUNT_THROTTLE_MS = 200;
+    const scheduleTimer = typeof g.setTimeout === 'function' ? g.setTimeout.bind(g) : setTimeout;
+    let mountTimer = null;
+    let lastMountTs = 0;
     const scheduleMount = () => {
-      if (rafPending) return;
-      rafPending = true;
-      g.requestAnimationFrame(() => {
-        rafPending = false;
-        mountHeaderButtons();
-      });
+      if (mountTimer !== null) return;
+      const elapsed = Date.now() - lastMountTs;
+      const waitMs = elapsed >= PRELOAD_MOUNT_THROTTLE_MS ? 16 : PRELOAD_MOUNT_THROTTLE_MS - elapsed;
+      mountTimer = scheduleTimer(() => {
+        mountTimer = null;
+        g.requestAnimationFrame(() => {
+          lastMountTs = Date.now();
+          mountHeaderButtons();
+        });
+      }, waitMs);
     };
 
     const startObserving = () => {
       ensureStylesInjected();
+      lastMountTs = Date.now();
       mountHeaderButtons();
+
+      // Inject Search / New Conversation / Changelog / View enhancements immediately when opening either the
+      // redesigned app logo menu (`app-logo-menu-trigger`, portaled under document.body) or legacy `title-menu-bar`.
+      if (
+        isFeatureEnabled('changelogMenuItem') ||
+        isFeatureEnabled('viewMenuEnhancements') ||
+        isFeatureEnabled('logoMenuNewConversation') ||
+        isFeatureEnabled('swapSearchAndNewConversation')
+      ) {
+        const triggerMenuInjection = () => {
+          scheduleTimer(injectChangelogMenuItem, 25);
+          scheduleTimer(injectChangelogMenuItem, 110);
+        };
+        g.document.addEventListener(
+          'pointerdown',
+          (e) => {
+            const target = e.target;
+            if (
+              target &&
+              typeof target.closest === 'function' &&
+              target.closest('[data-testid="title-menu-bar"], [data-testid="app-logo-menu-trigger"]')
+            ) {
+              triggerMenuInjection();
+            }
+          },
+          true
+        );
+        g.document.addEventListener(
+          'click',
+          (e) => {
+            const target = e.target;
+            if (
+              target &&
+              typeof target.closest === 'function' &&
+              target.closest('[data-testid="app-logo-menu-trigger"]')
+            ) {
+              triggerMenuInjection();
+            }
+          },
+          true
+        );
+        g.document.addEventListener(
+          'keydown',
+          (e) => {
+            if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'ArrowDown') return;
+            const target = e.target;
+            if (
+              target &&
+              typeof target.closest === 'function' &&
+              target.closest('[data-testid="app-logo-menu-trigger"]')
+            ) {
+              triggerMenuInjection();
+            }
+          },
+          true
+        );
+      }
+
+      // Track clicked sidecar 3-dot kebab menus so custom Run Now appears immediately on open,
+      // and sync Run Now enabled state immediately when toggling Pause/Resume switches.
+      if (isFeatureEnabled('exactScheduleRunNow')) {
+        g.document.addEventListener(
+          'pointerdown',
+          (e) => {
+            const target = e.target;
+            if (!target || typeof target.closest !== 'function') return;
+            const kebab = target.closest('[data-testid="sidecar-kebab"], [data-testid="sidecar-detail-kebab"]');
+            if (kebab) {
+              const host = kebab.closest('[data-sidecar-id]');
+              if (host) {
+                lastClickedSidecarKebabId = host.getAttribute('data-sidecar-id');
+              }
+              scheduleTimer(mountExactScheduleRunNowUI, 30);
+              return;
+            }
+            const menuRunNow = target.closest(`[data-testid="${EXACT_RUN_NOW_MENU_TEST_ID}"]`);
+            if (menuRunNow && (typeof e.button !== 'number' || e.button === 0)) {
+              if (menuRunNow.getAttribute('aria-disabled') === 'true') return;
+              const sid = menuRunNow.getAttribute('data-sidecar-id');
+              if (sid) {
+                e.preventDefault();
+                e.stopPropagation();
+                triggerExactScheduleRunNow(sid);
+                g.document.dispatchEvent(
+                  new g.KeyboardEvent('keydown', {
+                    key: 'Escape',
+                    code: 'Escape',
+                    bubbles: true,
+                    cancelable: true
+                  })
+                );
+              }
+            }
+          },
+          true
+        );
+        g.document.addEventListener(
+          'click',
+          (e) => {
+            const target = e.target;
+            if (!target || typeof target.closest !== 'function') return;
+            if (target.closest('[data-testid="sidecar-detail-enable-toggle"], [data-testid="sidecar-enable-toggle"]')) {
+              scheduleTimer(mountExactScheduleRunNowUI, 80);
+              scheduleTimer(mountExactScheduleRunNowUI, 300);
+            }
+          },
+          true
+        );
+      }
 
       const targetRoot = g.document.getElementById('root') || g.document.body || g.document.documentElement;
       if (!targetRoot) return;
