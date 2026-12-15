@@ -54,10 +54,12 @@
     usageLimitPill: true,
     voiceLiveButton: true,
     changelogMenuItem: true,
-    windowsTitlebarRedesign: true,
-    swapSearchAndNewConversation: true,
+    swapSearchAndNewConversation: false,
+    sidebarRowNewConversation: true,
     logoMenuNewConversation: false,
     sidebarNavCollapse: true,
+    logoMenuDirectNav: true,
+    sidebarToggleInLogoMenu: false,
     headerSettings: true,
     viewInFileExplorer: true,
     keepFinishedAtTop: true,
@@ -68,13 +70,19 @@
     contextUsageIndicator: true,
     bottomTerminalDrawer: true,
     curatedFeatureFlags: true,
+    sidebarInboxMode: false,
+    imageGenDelight: true,
+    enhancedFileViewer: true,
+    dictationRework: true,
+    browserChromeCookieImport: true,
+    moveConversationToProject: true,
+    removeInsetShellBorder: true,
     onyxSidebarPolish: true,
     inlineCodePills: true,
     runningEmptyIcon: true,
     dayOneUpdaterCohort: true,
     automationsLayoutFix: false,
     exactScheduleRunNow: true,
-    conversationForking: true,
     performanceMode: false
   };
   const FEATURES = Object.assign(
@@ -83,6 +91,8 @@
     runtimeCfg.features && typeof runtimeCfg.features === 'object' ? runtimeCfg.features : {}
   );
   const isFeatureEnabled = (name) => Boolean(FEATURES[name]);
+  const hasSidebarRowNewConvo = () =>
+    isFeatureEnabled('sidebarRowNewConversation') || isFeatureEnabled('swapSearchAndNewConversation');
 
   const STORAGE_KEY = runtimeCfg.storageKey || 'agy.sidebarNavCollapsed.v1';
   const SHORTCUT_KEY = String(runtimeCfg.shortcutKey || 'm').toLowerCase();
@@ -100,12 +110,19 @@
   const ATTR_CHANGELOG_OPTION = 'data-agy-changelog-option';
   const ATTR_NEW_CONVO_OPTION = 'data-agy-new-convo-option';
   const ATTR_SEARCH_OPTION = 'data-agy-search-option';
+  const ATTR_AUTOMATIONS_OPTION = 'data-agy-automations-option';
+  const ATTR_PLUGINS_OPTION = 'data-agy-plugins-option';
+  const ATTR_SIDEBAR_TOGGLE_OPTION = 'data-agy-sidebar-toggle-option';
 
   const TOGGLE_TEST_ID = 'sidebar-nav-collapse-toggle';
   const HEADER_NEW_CONVO_TEST_ID = 'header-new-conversation-button';
+  const SIDEBAR_ROW_NEW_CONVO_TEST_ID = 'sidebar-row-new-conversation-button';
   const HEADER_SETTINGS_TEST_ID = 'header-settings-button';
   const LOGO_MENU_NEW_CONVO_TEST_ID = 'app-logo-menu-new-conversation';
   const LOGO_MENU_SEARCH_TEST_ID = 'app-logo-menu-search';
+  const LOGO_MENU_AUTOMATIONS_TEST_ID = 'app-logo-menu-automations';
+  const LOGO_MENU_PLUGINS_TEST_ID = 'app-logo-menu-plugins';
+  const LOGO_MENU_SIDEBAR_TOGGLE_TEST_ID = 'app-logo-menu-toggle-sidebar-nav';
   const LEGACY_TOPBAR_TEST_ID = 'title-menubar-collapse-toggle';
   const EXACT_RUN_NOW_DETAIL_TEST_ID = 'agy-sidecar-detail-run-now';
   const EXACT_RUN_NOW_ROW_TEST_ID = 'agy-automation-run-now';
@@ -464,12 +481,8 @@
     let cachedOptimisticTrajectory = null;
     let cachedFeatureManager = null;
     let cachedFeatureProviderFiber = null;
-    let conversationForkPatched = false;
-    let conversationForkProviderBumped = false;
-    let lastBumpedForkFeatureManager = null;
-    let titlebarRedesignPatched = false;
-    let titlebarRedesignProviderBumped = false;
-    let lastBumpedTitlebarFeatureManager = null;
+    const patchedFeatureManagers = new WeakSet();
+    const bumpedFeatureProviderFibers = new WeakSet();
     let reduxStoreSubscribed = false;
     let isSyncingConversationOrder = false;
     let lastProcessedSummariesRef = null;
@@ -582,26 +595,7 @@
           ) {
             ensureAgentServiceCompactWrapped(props.value);
           }
-          if (
-            props.value &&
-            typeof props.value === 'object' &&
-            props.value.config &&
-            props.value.getCache instanceof Map &&
-            typeof props.value.get === 'function'
-          ) {
-            if (props.value !== cachedFeatureManager) {
-              cachedFeatureManager = props.value;
-              conversationForkPatched = false;
-              titlebarRedesignPatched = false;
-            }
-          }
-          if (
-            props.featureManagerV2 &&
-            typeof props.featureManagerV2 === 'object' &&
-            'userCohort' in props
-          ) {
-            cachedFeatureProviderFiber = fiber;
-          }
+          inspectFeatureProviderFiber(fiber);
           if (
             hasFeature('contextUsageIndicator') &&
             props.value &&
@@ -636,6 +630,20 @@
             const rawFlags = window.localStorage.getItem('jetski.developer.customFlagOverrides');
             if (rawFlags) {
               storageSvc.store('jetski.developer.customFlagOverrides', rawFlags);
+            }
+          }
+        }
+        if (
+          storageSvc &&
+          window.localStorage &&
+          window.localStorage.getItem('agy.sidebarInboxMode.pendingMainSync.v1') === 'true'
+        ) {
+          window.localStorage.removeItem('agy.sidebarInboxMode.pendingMainSync.v1');
+          if (typeof storageSvc.store === 'function') {
+            const curInboxVal =
+              typeof storageSvc.get === 'function' ? storageSvc.get('sidebar_inbox_mode') : undefined;
+            if (curInboxVal !== 'false' && curInboxVal !== false) {
+              storageSvc.store('sidebar_inbox_mode', 'true');
             }
           }
         }
@@ -1013,10 +1021,9 @@
     }
 
     /**
-     * Tracks the `cascadeId` of whichever conversation 3-dot kebab button was most recently clicked,
-     * and ensures native conversation forking is active before the 3-dot menu renders.
+     * Tracks the `cascadeId` of whichever conversation 3-dot kebab button was most recently clicked.
      */
-    if (hasFeature('viewInFileExplorer') || hasFeature('conversationForking')) {
+    if (hasFeature('viewInFileExplorer')) {
       document.addEventListener(
         'pointerdown',
         (e) => {
@@ -1026,19 +1033,12 @@
             if (info.cascadeId) {
               lastClickedKebabCascadeId = info.cascadeId;
             }
-            if (hasFeature('conversationForking')) {
+            // Trigger menu injection promptly after pointerdown rather than waiting for the throttled observer.
+            setTimeout(() => {
               try {
-                enableNativeConversationForking(kebab);
+                injectOpenInExplorerMenuItem();
               } catch {}
-            }
-            if (hasFeature('viewInFileExplorer')) {
-              // Trigger menu injection promptly after pointerdown rather than waiting for the throttled observer.
-              setTimeout(() => {
-                try {
-                  injectOpenInExplorerMenuItem();
-                } catch {}
-              }, 30);
-            }
+            }, 30);
           }
         },
         true
@@ -3310,9 +3310,6 @@
           'enable-aux-pane-redesign': true,
           'enable-jetbox-terminal-v2': true,
           'enable-bottom-terminal-panel': true,
-          'enable-conversation-forking': hasFeature('conversationForking'),
-          'enable-fork-at-historical-step': hasFeature('conversationForking'),
-          'enable-fork-in-new-worktree': hasFeature('conversationForking'),
           'enable-side-question-rework': true
         };
         let changed = false;
@@ -3366,65 +3363,8 @@
       } catch {}
     }
 
-    function ensureStandaloneForkFlagOverrides() {
-      try {
-        if (!window.localStorage) return;
-        const storageKey = 'jetski.developer.customFlagOverrides';
-        const raw = window.localStorage.getItem(storageKey);
-        let current = {};
-        if (raw) {
-          try {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              current = parsed;
-            }
-          } catch {}
-        }
-        const forkFlags = [
-          'enable-conversation-forking',
-          'enable-fork-at-historical-step',
-          'enable-fork-in-new-worktree'
-        ];
-        let changed = false;
-        if (hasFeature('conversationForking')) {
-          for (const flagName of forkFlags) {
-            if (current[flagName] !== true) {
-              current[flagName] = true;
-              changed = true;
-            }
-          }
-        } else if (!hasFeature('curatedFeatureFlags')) {
-          for (const flagName of forkFlags) {
-            if (flagName in current) {
-              delete current[flagName];
-              changed = true;
-            }
-          }
-        }
-        if (changed) {
-          const nextRaw = JSON.stringify(current);
-          window.localStorage.setItem(storageKey, nextRaw);
-          try {
-            window.dispatchEvent(new Event('agy-flag-overrides-write'));
-          } catch {}
-          try {
-            window.dispatchEvent(
-              new StorageEvent('storage', {
-                key: storageKey,
-                oldValue: raw,
-                newValue: nextRaw,
-                storageArea: window.localStorage
-              })
-            );
-          } catch {}
-        }
-      } catch {}
-    }
-
     if (hasFeature('curatedFeatureFlags')) {
       ensureDefaultCustomFlagOverrides();
-    } else if (hasFeature('conversationForking')) {
-      ensureStandaloneForkFlagOverrides();
     }
 
     let hasCleanedLegacyContextLimits = false;
@@ -4409,519 +4349,6 @@
     }
 
     /**
-     * Sets the 3 external conversation-forking booleans on a `conversationView` feature object.
-     * Returns `true` if any property changed.
-     */
-    function patchForkFlagFields(obj) {
-      if (!obj || typeof obj !== 'object') return false;
-      let changed = false;
-      if (obj.conversationForkingEnabled !== true) {
-        obj.conversationForkingEnabled = true;
-        changed = true;
-      }
-      if (obj.conversationForkingHistoricalStep !== true) {
-        obj.conversationForkingHistoricalStep = true;
-        changed = true;
-      }
-      if (obj.conversationForkingNewWorktree !== true) {
-        obj.conversationForkingNewWorktree = true;
-        changed = true;
-      }
-      return changed;
-    }
-
-    /**
-     * Patches a FeatureManager `conversationView` config entry in place so Antigravity's native
-     * `Nj().get("conversationView")` enables conversation forking on external release builds,
-     * where `sqa`'s `canApplyDeveloperOverrides` is `false` and `jetski.developer.customFlagOverrides`
-     * from storage are ignored during `tna` evaluation.
-     */
-    function patchConversationViewConfig(cvConfig) {
-      if (!cvConfig || typeof cvConfig !== 'object') return false;
-      let changed = false;
-      if (cvConfig.feature && typeof cvConfig.feature === 'object') {
-        if (patchForkFlagFields(cvConfig.feature)) changed = true;
-      }
-      if (cvConfig.default && typeof cvConfig.default === 'object') {
-        if (patchForkFlagFields(cvConfig.default)) changed = true;
-      }
-      const ruleGroups = [cvConfig.applyFirst, cvConfig.applyAll, cvConfig.important];
-      for (let g = 0; g < ruleGroups.length; g++) {
-        const group = ruleGroups[g];
-        if (!Array.isArray(group)) continue;
-        for (let i = 0; i < group.length; i++) {
-          const rule = group[i];
-          if (!rule || !rule.feature || typeof rule.feature !== 'object') continue;
-          if (rule.feature.conversationForkingEnabled === false) {
-            delete rule.feature.conversationForkingEnabled;
-            changed = true;
-          }
-          if (rule.feature.conversationForkingHistoricalStep === false) {
-            delete rule.feature.conversationForkingHistoricalStep;
-            changed = true;
-          }
-          if (rule.feature.conversationForkingNewWorktree === false) {
-            delete rule.feature.conversationForkingNewWorktree;
-            changed = true;
-          }
-        }
-      }
-      return changed;
-    }
-
-    /**
-     * Removes explicit `false` fork overrides from a skin or variant `conversationView` entry
-     * without introducing unrelated keys onto that override object.
-     */
-    function stripFalseForkOverrides(entry) {
-      if (!entry || typeof entry !== 'object') return false;
-      let changed = false;
-      const targets = [entry.feature, entry.default];
-      for (let i = 0; i < targets.length; i++) {
-        const obj = targets[i];
-        if (!obj || typeof obj !== 'object') continue;
-        if (obj.conversationForkingEnabled === false) {
-          delete obj.conversationForkingEnabled;
-          changed = true;
-        }
-        if (obj.conversationForkingHistoricalStep === false) {
-          delete obj.conversationForkingHistoricalStep;
-          changed = true;
-        }
-        if (obj.conversationForkingNewWorktree === false) {
-          delete obj.conversationForkingNewWorktree;
-          changed = true;
-        }
-      }
-      return changed;
-    }
-
-    /**
-     * Collects live `FeatureManager` (`tna`) instances reachable from `cachedFeatureManager` and
-     * `cachedFeatureProviderFiber`'s `vna.Provider` child (including its React `alternate`).
-     */
-    function collectLiveFeatureManagers() {
-      const managers = [];
-      const addIfValid = (val) => {
-        if (
-          val &&
-          typeof val === 'object' &&
-          val.config &&
-          val.getCache instanceof Map &&
-          typeof val.get === 'function' &&
-          managers.indexOf(val) === -1
-        ) {
-          managers.push(val);
-        }
-      };
-      addIfValid(cachedFeatureManager);
-      if (cachedFeatureProviderFiber) {
-        const c1 = cachedFeatureProviderFiber.child;
-        if (c1 && c1.memoizedProps) addIfValid(c1.memoizedProps.value);
-        const alt = cachedFeatureProviderFiber.alternate;
-        const c2 = alt && alt.child;
-        if (c2 && c2.memoizedProps) addIfValid(c2.memoizedProps.value);
-      }
-      return managers;
-    }
-
-    /**
-     * Unlocks Antigravity's native conversation forking UI (`Fork >` submenu in sidebar 3-dot
-     * menus, pane header menu, per-message fork toolbar/context menu, historical-step forking,
-     * git worktree `Fork in Shared Workspace`, and `Forked from` banners) by patching
-     * `conversationView` on `FeatureManager` (`tna`) and `FeatureProvider` (`sqa`), evicting
-     * cached evaluations, and bumping `sqa`'s numeric refresh state once so mounted consumers
-     * re-read the updated context.
-     */
-    function enableNativeConversationForking(startEl) {
-      if (!hasFeature('conversationForking')) return false;
-
-      // Fast path: once patched and provider-bumped, confirm in O(1) that every live
-      // FeatureManager instance still evaluates all 3 fork flags to true.
-      if (conversationForkPatched && conversationForkProviderBumped && cachedFeatureManager) {
-        const liveManagers = collectLiveFeatureManagers();
-        let allEnabled = liveManagers.length > 0;
-        for (let i = 0; i < liveManagers.length; i++) {
-          const fm = liveManagers[i];
-          const cv = fm.getCache.get('conversationView');
-          if (
-            cv &&
-            (cv.conversationForkingEnabled !== true ||
-              cv.conversationForkingHistoricalStep !== true ||
-              cv.conversationForkingNewWorktree !== true)
-          ) {
-            allEnabled = false;
-            break;
-          }
-          const cfgCv = fm.config && fm.config.conversationView;
-          const baseObj = cfgCv && (cfgCv.feature || cfgCv.default);
-          if (
-            baseObj &&
-            (baseObj.conversationForkingEnabled !== true ||
-              baseObj.conversationForkingHistoricalStep !== true ||
-              baseObj.conversationForkingNewWorktree !== true)
-          ) {
-            allEnabled = false;
-            break;
-          }
-        }
-        if (allEnabled) return true;
-        conversationForkPatched = false;
-      }
-
-      if (!cachedFeatureManager || !cachedFeatureProviderFiber) {
-        const probes = [];
-        if (startEl) probes.push(startEl);
-        const probeSelectors = [
-          '[data-testid="conversation-kebab"]',
-          '[data-testid="sidebar-search-button"]',
-          '[data-testid="pane-titlebar-toolbar"]',
-          '[data-testid="agent-input-box"]',
-          '[data-testid="title-menu-bar"]',
-          '[role="navigation"][aria-label="Sidebar"]',
-          '.agy-shell'
-        ];
-        for (let i = 0; i < probeSelectors.length; i++) {
-          const el = document.querySelector(probeSelectors[i]);
-          if (el) probes.push(el);
-        }
-        for (let i = 0; i < probes.length; i++) {
-          inspectFiberAncestors(probes[i]);
-          if (cachedFeatureManager && cachedFeatureProviderFiber) break;
-        }
-      }
-
-      const managers = collectLiveFeatureManagers();
-      const anaFiber = cachedFeatureProviderFiber;
-      if (managers.length === 0 && !anaFiber) return false;
-
-      let configPatched = false;
-
-      // Patch the source `featureManagerV2` passed into `sqa` (and its React alternate) so every
-      // subsequent `new tna(b, ...)` created on Mendel load or resize keeps forking enabled.
-      const providerFibers = [];
-      if (anaFiber) providerFibers.push(anaFiber);
-      if (anaFiber && anaFiber.alternate) providerFibers.push(anaFiber.alternate);
-      for (let i = 0; i < providerFibers.length; i++) {
-        const props = providerFibers[i].memoizedProps;
-        const fm = props && props.featureManagerV2;
-        if (fm && typeof fm === 'object') {
-          if (fm.platformComponents && patchConversationViewConfig(fm.platformComponents.conversationView)) {
-            configPatched = true;
-          }
-          if (fm.features && patchConversationViewConfig(fm.features.conversationView)) {
-            configPatched = true;
-          }
-          if (fm.skins && typeof fm.skins === 'object') {
-            const skinList = Object.values(fm.skins);
-            for (let s = 0; s < skinList.length; s++) {
-              const skinDef = skinList[s] && skinList[s].skin;
-              if (!skinDef || typeof skinDef !== 'object') continue;
-              if (skinDef.platformComponents && stripFalseForkOverrides(skinDef.platformComponents.conversationView)) {
-                configPatched = true;
-              }
-              if (skinDef.features && stripFalseForkOverrides(skinDef.features.conversationView)) {
-                configPatched = true;
-              }
-            }
-          }
-        }
-      }
-
-      let verifiedEnabled = false;
-      let primaryManager = null;
-      for (let i = 0; i < managers.length; i++) {
-        const tkaValue = managers[i];
-        if (!primaryManager) primaryManager = tkaValue;
-        if (tkaValue.config && patchConversationViewConfig(tkaValue.config.conversationView)) {
-          configPatched = true;
-        }
-        if (tkaValue.skin && stripFalseForkOverrides(tkaValue.skin.conversationView)) {
-          configPatched = true;
-        }
-        if (tkaValue.baselineSkin && stripFalseForkOverrides(tkaValue.baselineSkin.conversationView)) {
-          configPatched = true;
-        }
-        if (Array.isArray(tkaValue.variantFeatures)) {
-          for (let v = 0; v < tkaValue.variantFeatures.length; v++) {
-            const vf = tkaValue.variantFeatures[v];
-            if (vf && stripFalseForkOverrides(vf.conversationView)) {
-              configPatched = true;
-            }
-          }
-        }
-
-        const prevCached = tkaValue.getCache.get('conversationView');
-        if (prevCached && typeof prevCached === 'object') {
-          if (patchForkFlagFields(prevCached)) {
-            configPatched = true;
-          }
-        }
-        if (configPatched) {
-          tkaValue.getCache.delete('conversationView');
-          if (tkaValue.baselineCache instanceof Map) {
-            tkaValue.baselineCache.delete('conversationView');
-          }
-        }
-
-        let evaluatedCv = null;
-        try {
-          evaluatedCv = tkaValue.get('conversationView');
-        } catch {}
-        if (evaluatedCv && typeof evaluatedCv === 'object') {
-          if (patchForkFlagFields(evaluatedCv)) {
-            configPatched = true;
-          }
-          if (
-            evaluatedCv.conversationForkingEnabled === true &&
-            evaluatedCv.conversationForkingHistoricalStep === true &&
-            evaluatedCv.conversationForkingNewWorktree === true
-          ) {
-            verifiedEnabled = true;
-          }
-        }
-      }
-
-      // Trigger one state bump on `sqa`'s numeric Mendel-refresh `useState` hook (`[q, t]`) so
-      // React rebuilds `vna.Provider` with a fresh `tna` reference and re-renders mounted sidebar
-      // menus and message toolbars cleanly.
-      const needsProviderBump =
-        Boolean(anaFiber) &&
-        (configPatched || !conversationForkProviderBumped) &&
-        (!primaryManager || lastBumpedForkFeatureManager !== primaryManager);
-      if (needsProviderBump) {
-        const dispatchNumericStateHook = (fiberNode) => {
-          let hook = fiberNode && fiberNode.memoizedState;
-          while (hook) {
-            if (
-              typeof hook.memoizedState === 'number' &&
-              hook.queue &&
-              typeof hook.queue.dispatch === 'function'
-            ) {
-              if (primaryManager) lastBumpedForkFeatureManager = primaryManager;
-              conversationForkProviderBumped = true;
-              try {
-                hook.queue.dispatch((prev) => (typeof prev === 'number' ? prev + 1 : 1));
-              } catch {}
-              return true;
-            }
-            hook = hook.next;
-          }
-          return false;
-        };
-        if (!dispatchNumericStateHook(anaFiber) && anaFiber.alternate) {
-          dispatchNumericStateHook(anaFiber.alternate);
-        }
-      }
-
-      if (verifiedEnabled) {
-        conversationForkPatched = true;
-      }
-      return verifiedEnabled;
-    }
-
-    /**
-     * Removes the `customFlag: "windows-titlebar-redesign"` requirement from a FeatureManager
-     * rule group (`applyFirst`, `applyAll`, `important`) while keeping `host` (`Electron`) and
-     * `os` (`windows` / `linux`) checks intact so the redesigned logo-menu titlebar activates
-     * natively on Windows Electron even when Google disables the Mendel experiment server-side.
-     */
-    function stripTitlebarRedesignCustomFlagGate(entry) {
-      if (!entry || typeof entry !== 'object') return false;
-      let changed = false;
-      const ruleGroups = [entry.applyFirst, entry.applyAll, entry.important];
-      for (let g = 0; g < ruleGroups.length; g++) {
-        const group = ruleGroups[g];
-        if (!Array.isArray(group)) continue;
-        for (let i = 0; i < group.length; i++) {
-          const rule = group[i];
-          if (
-            rule &&
-            rule.runtimeGating &&
-            typeof rule.runtimeGating === 'object' &&
-            rule.runtimeGating.customFlag === 'windows-titlebar-redesign'
-          ) {
-            delete rule.runtimeGating.customFlag;
-            changed = true;
-          }
-        }
-      }
-      return changed;
-    }
-
-    /**
-     * Patches the source `featureManagerV2` schema (`platformComponents`, `outerShell`, `features`)
-     * so every future `new Doa(...)` created on 5-minute Mendel polls keeps `windows-titlebar-redesign`
-     * enabled on Windows/Linux Electron.
-     */
-    function patchTitlebarFeatureSource(fm) {
-      if (!fm || typeof fm !== 'object') return false;
-      let changed = false;
-      const buckets = [fm.platformComponents, fm.outerShell, fm.features];
-      const keys = ['titlebarComponent', 'desktopWindow', 'sidebarComponent'];
-      for (let b = 0; b < buckets.length; b++) {
-        const bucket = buckets[b];
-        if (!bucket || typeof bucket !== 'object') continue;
-        for (let k = 0; k < keys.length; k++) {
-          if (stripTitlebarRedesignCustomFlagGate(bucket[keys[k]])) {
-            changed = true;
-          }
-        }
-      }
-      return changed;
-    }
-
-    /**
-     * Force-enables Antigravity's `windows-titlebar-redesign` (`showLogoMenu: true`, `showMenuBar: false`,
-     * `windowControlsReservePx: 138`, `heightPx: 46`, `topPaddingPx: 4`, `desktopWindow.enableDrag: true`)
-     * locally in `FeatureManager` (`Doa`) and `FeatureProvider` (`jwa`), evicts cached evaluations, and
-     * bumps `jwa`'s numeric refresh state hook once so the redesigned top-left logo dropdown mounts
-     * immediately and stays active across Mendel polls.
-     */
-    function enableNativeWindowsTitlebarRedesign(startEl) {
-      if (!hasFeature('windowsTitlebarRedesign')) return false;
-
-      // Fast path: once patched and provider-bumped, confirm in O(1) that every live
-      // FeatureManager still evaluates `titlebarComponent` with `showLogoMenu: true` and
-      // `showMenuBar: false` and that `[data-testid="app-logo-menu-trigger"]` is mounted.
-      if (titlebarRedesignPatched && titlebarRedesignProviderBumped && cachedFeatureManager) {
-        const liveManagers = collectLiveFeatureManagers();
-        let allEnabled = liveManagers.length > 0 && Boolean(document.querySelector('[data-testid="app-logo-menu-trigger"]'));
-        if (allEnabled) {
-          for (let i = 0; i < liveManagers.length; i++) {
-            const fm = liveManagers[i];
-            const tb = fm.getCache.get('titlebarComponent');
-            if (tb && (tb.showLogoMenu !== true || tb.showMenuBar !== false)) {
-              allEnabled = false;
-              break;
-            }
-          }
-        }
-        if (allEnabled) return true;
-        titlebarRedesignPatched = false;
-      }
-
-      if (!cachedFeatureManager || !cachedFeatureProviderFiber) {
-        const probes = [];
-        if (startEl) probes.push(startEl);
-        const probeSelectors = [
-          '[data-testid="title-menu-bar"]',
-          '[data-testid="app-logo-menu-trigger"]',
-          '[data-testid="sidebar-search-button"]',
-          '[data-testid="header-new-conversation-button"]',
-          '[data-testid="pane-titlebar-toolbar"]',
-          '[role="navigation"][aria-label="Sidebar"]',
-          '.agy-shell'
-        ];
-        for (let i = 0; i < probeSelectors.length; i++) {
-          const el = document.querySelector(probeSelectors[i]);
-          if (el) probes.push(el);
-        }
-        for (let i = 0; i < probes.length; i++) {
-          inspectFiberAncestors(probes[i]);
-          if (cachedFeatureManager && cachedFeatureProviderFiber) break;
-        }
-      }
-
-      const managers = collectLiveFeatureManagers();
-      const anaFiber = cachedFeatureProviderFiber;
-      if (managers.length === 0 && !anaFiber) return false;
-
-      let configPatched = false;
-
-      // Patch the source `featureManagerV2` passed into `jwa` (and its React alternate) so every
-      // subsequent `new Doa(b, ...)` created on Mendel refreshes keeps `windows-titlebar-redesign` active.
-      const providerFibers = [];
-      if (anaFiber) providerFibers.push(anaFiber);
-      if (anaFiber && anaFiber.alternate) providerFibers.push(anaFiber.alternate);
-      for (let i = 0; i < providerFibers.length; i++) {
-        const props = providerFibers[i].memoizedProps;
-        if (props && props.featureManagerV2 && patchTitlebarFeatureSource(props.featureManagerV2)) {
-          configPatched = true;
-        }
-      }
-
-      let verifiedEnabled = false;
-      let primaryManager = null;
-      const targetFeatureKeys = ['titlebarComponent', 'desktopWindow', 'sidebarComponent'];
-      for (let i = 0; i < managers.length; i++) {
-        const fm = managers[i];
-        if (!primaryManager) primaryManager = fm;
-        if (fm.config && typeof fm.config === 'object') {
-          for (let k = 0; k < targetFeatureKeys.length; k++) {
-            if (stripTitlebarRedesignCustomFlagGate(fm.config[targetFeatureKeys[k]])) {
-              configPatched = true;
-            }
-          }
-        }
-        if (
-          fm.runtimeEnvironment &&
-          Array.isArray(fm.runtimeEnvironment.customFlags) &&
-          fm.runtimeEnvironment.customFlags.indexOf('windows-titlebar-redesign') === -1
-        ) {
-          fm.runtimeEnvironment.customFlags.push('windows-titlebar-redesign');
-          configPatched = true;
-        }
-
-        const prevTb = fm.getCache.get('titlebarComponent');
-        if (configPatched || (prevTb && (prevTb.showLogoMenu !== true || prevTb.showMenuBar !== false))) {
-          for (let k = 0; k < targetFeatureKeys.length; k++) {
-            fm.getCache.delete(targetFeatureKeys[k]);
-            if (fm.baselineCache instanceof Map) {
-              fm.baselineCache.delete(targetFeatureKeys[k]);
-            }
-          }
-        }
-
-        let evaluatedTb = null;
-        try {
-          evaluatedTb = fm.get('titlebarComponent');
-        } catch {}
-        if (evaluatedTb && evaluatedTb.showLogoMenu === true && evaluatedTb.showMenuBar === false) {
-          verifiedEnabled = true;
-        }
-      }
-
-      // Bump `jwa`'s numeric Mendel-refresh `useState` hook once so React rebuilds `Foa.Provider`
-      // with a fresh `Doa` reference and swaps out `[data-testid="title-menu-bar"]` for
-      // `[data-testid="app-logo-menu-trigger"]` + native 46px `titleBarOverlay` height via `umb()`.
-      const hasLogoTriggerDom = Boolean(document.querySelector('[data-testid="app-logo-menu-trigger"]'));
-      const needsProviderBump =
-        Boolean(anaFiber) &&
-        (configPatched || !titlebarRedesignProviderBumped || !hasLogoTriggerDom) &&
-        (!primaryManager || lastBumpedTitlebarFeatureManager !== primaryManager);
-      if (needsProviderBump) {
-        const dispatchNumericStateHook = (fiberNode) => {
-          let hook = fiberNode && fiberNode.memoizedState;
-          while (hook) {
-            if (
-              typeof hook.memoizedState === 'number' &&
-              hook.queue &&
-              typeof hook.queue.dispatch === 'function'
-            ) {
-              if (primaryManager) lastBumpedTitlebarFeatureManager = primaryManager;
-              titlebarRedesignProviderBumped = true;
-              try {
-                hook.queue.dispatch((prev) => (typeof prev === 'number' ? prev + 1 : 1));
-              } catch {}
-              return true;
-            }
-            hook = hook.next;
-          }
-          return false;
-        };
-        if (!dispatchNumericStateHook(anaFiber) && anaFiber.alternate) {
-          dispatchNumericStateHook(anaFiber.alternate);
-        }
-      }
-
-      if (verifiedEnabled && hasLogoTriggerDom) {
-        titlebarRedesignPatched = true;
-      }
-      return verifiedEnabled;
-    }
-
-    /**
      * Returns the SVG markup for the native `Compact context` button inside
      * `[data-testid="context-usage-panel"]` based on the current state (`ready`, `compacting`, `compacted`).
      */
@@ -5155,26 +4582,6 @@
             typeof props.value.sendUserCascadeMessage === 'function'
           ) {
             ensureAgentServiceCompactWrapped(props.value);
-          }
-          if (
-            props.value &&
-            typeof props.value === 'object' &&
-            props.value.config &&
-            props.value.getCache instanceof Map &&
-            typeof props.value.get === 'function'
-          ) {
-            if (props.value !== cachedFeatureManager) {
-              cachedFeatureManager = props.value;
-              conversationForkPatched = false;
-              titlebarRedesignPatched = false;
-            }
-          }
-          if (
-            props.featureManagerV2 &&
-            typeof props.featureManagerV2 === 'object' &&
-            'userCohort' in props
-          ) {
-            cachedFeatureProviderFiber = curr;
           }
           if (
             props.value &&
@@ -5970,13 +5377,319 @@
       }
     }
 
+    // Antigravity 2.39.0 opt-in FeatureManager rules mapped declaratively so each mod toggle
+    // can unlock runtime-gated features even when Mendel or developer customFlagOverrides are off.
+    const NATIVE_OPT_IN_RULES = [
+      {
+        featureKey: 'sidebarInboxMode',
+        customFlags: ['enable-sidebar-redesign', 'enable-sidebar-inbox-mode', 'enable-sidebar-inbox-mode-default'],
+        configTargets: {
+          sidebarRedesign: { enabled: true },
+          sidebarInboxMode: { enabled: true },
+          sidebarInboxModeDefault: { enabled: true }
+        }
+      },
+      {
+        featureKey: 'imageGenDelight',
+        customFlags: ['enable-image-gen-delight'],
+        configTargets: {
+          imageGenDelight: { enabled: true }
+        }
+      },
+      {
+        featureKey: 'enhancedFileViewer',
+        customFlags: ['enable-enhanced-file-viewer'],
+        configTargets: {
+          enhancedFileViewer: { enabled: true }
+        },
+        invalidateKeys: ['fileTokenization']
+      },
+      {
+        featureKey: 'dictationRework',
+        customFlags: ['enable-dictation-rework'],
+        configTargets: {
+          dictationRework: { enabled: true }
+        },
+        settingsTargets: {
+          dictationLanguages: { visible: true }
+        }
+      },
+      {
+        featureKey: 'browserChromeCookieImport',
+        customFlags: [
+          'enable-browser-chrome-cookie-import',
+          'enable-browser-site-data-controls',
+          'enable-hub-builtin-browser'
+        ],
+        configTargets: {
+          browserChromeCookieImport: { enabled: true },
+          browserSiteDataControls: { enabled: true }
+        },
+        invalidateKeys: ['browserAuxPane']
+      },
+      {
+        featureKey: 'moveConversationToProject',
+        customFlags: ['enable-move-conversation-to-project'],
+        configTargets: {
+          moveConversationToProject: { enabled: true }
+        }
+      }
+    ];
+
+    function inspectFeatureProviderFiber(fiber) {
+      const props = fiber && fiber.memoizedProps;
+      if (!props || typeof props !== 'object') return;
+      if (
+        props.value &&
+        typeof props.value === 'object' &&
+        typeof props.value.get === 'function' &&
+        props.value.runtimeEnvironment &&
+        props.value.config &&
+        typeof props.value.config === 'object' &&
+        props.value.getCache &&
+        typeof props.value.getCache.delete === 'function'
+      ) {
+        cachedFeatureManager = props.value;
+      }
+      if ('featureManagerV2' in props && 'userCohort' in props) {
+        cachedFeatureProviderFiber = fiber;
+      }
+    }
+
+    function captureFeatureManagerFromDom() {
+      const candidates = [];
+      const matched = document.querySelectorAll(
+        '[data-testid="app-logo-menu-trigger"], [data-testid="sidebar-toggle"], [data-testid="sidebar-search-button"], main, aside'
+      );
+      for (let i = 0; i < matched.length; i++) {
+        candidates.push(matched[i]);
+      }
+      if (document.body && document.body.firstElementChild) {
+        candidates.push(document.body.firstElementChild);
+      }
+      for (const anchor of candidates) {
+        let fiber = getReactFiber(anchor);
+        let depth = 0;
+        while (fiber && depth < 160) {
+          inspectFeatureProviderFiber(fiber);
+          if (cachedFeatureManager && cachedFeatureProviderFiber) {
+            return;
+          }
+          fiber = fiber.return;
+          depth++;
+        }
+      }
+    }
+
+    function injectCustomFlags(env, flags) {
+      if (!env || typeof env !== 'object' || !flags.length) return false;
+      if (!Array.isArray(env.customFlags)) {
+        env.customFlags = flags.slice();
+        return true;
+      }
+      let added = false;
+      for (const flag of flags) {
+        if (!env.customFlags.includes(flag)) {
+          env.customFlags.push(flag);
+          added = true;
+        }
+      }
+      return added;
+    }
+
+    function stripCustomFlagGating(entry, activeFlagSet) {
+      if (!entry || typeof entry !== 'object') return false;
+      let stripped = false;
+      for (const listKey of ['applyAll', 'applyFirst', 'important']) {
+        const list = entry[listKey];
+        if (!Array.isArray(list)) continue;
+        for (const rule of list) {
+          const rg = rule && rule.runtimeGating;
+          if (rg && typeof rg.customFlag === 'string' && activeFlagSet.has(rg.customFlag)) {
+            // Clearing only customFlag preserves host/cohort constraints and lazy getters.
+            delete rg.customFlag;
+            stripped = true;
+          }
+        }
+      }
+      return stripped;
+    }
+
+    function patchFeatureConfigEntry(container, key, patchObj, activeFlagSet) {
+      if (!container || typeof container !== 'object') return false;
+      const entry = container[key];
+      if (!entry || typeof entry !== 'object') return false;
+      let mutated = stripCustomFlagGating(entry, activeFlagSet);
+      if (patchObj && typeof patchObj === 'object') {
+        const desc = Object.getOwnPropertyDescriptor(entry, 'feature');
+        // Never invoke lazy getter-backed `feature` fields like `fileTokenization`.
+        if (!desc || !desc.get) {
+          if (entry.feature && typeof entry.feature === 'object') {
+            for (const [pk, pv] of Object.entries(patchObj)) {
+              if (entry.feature[pk] !== pv) {
+                entry.feature[pk] = pv;
+                mutated = true;
+              }
+            }
+          } else if (entry.feature !== true && patchObj.enabled === true) {
+            entry.feature = true;
+            mutated = true;
+          }
+        }
+      }
+      return mutated;
+    }
+
+    function bumpFeatureProviderFiberHook(fiber) {
+      if (
+        !fiber ||
+        bumpedFeatureProviderFibers.has(fiber) ||
+        (fiber.alternate && bumpedFeatureProviderFibers.has(fiber.alternate))
+      ) {
+        return false;
+      }
+      let hook = fiber.memoizedState;
+      let guard = 0;
+      while (hook && guard < 24) {
+        if (
+          typeof hook.memoizedState === 'number' &&
+          hook.queue &&
+          typeof hook.queue.dispatch === 'function'
+        ) {
+          bumpedFeatureProviderFibers.add(fiber);
+          if (fiber.alternate) {
+            bumpedFeatureProviderFibers.add(fiber.alternate);
+          }
+          try {
+            hook.queue.dispatch((v) => (typeof v === 'number' ? v + 1 : 2));
+            return true;
+          } catch {
+            return false;
+          }
+        }
+        hook = hook.next;
+        guard++;
+      }
+      return false;
+    }
+
+    function applyNativeOptInFeatureOverrides() {
+      const activeRules = NATIVE_OPT_IN_RULES.filter((r) => hasFeature(r.featureKey));
+      if (!activeRules.length) return;
+
+      captureFeatureManagerFromDom();
+      const fm = cachedFeatureManager;
+      const providerFiber = cachedFeatureProviderFiber;
+      if (!fm && !providerFiber) return;
+
+      const activeFlags = [];
+      const activeFlagSet = new Set();
+      const cacheKeys = new Set();
+      const settingsKeys = new Set();
+      for (const rule of activeRules) {
+        for (const f of rule.customFlags) {
+          if (!activeFlagSet.has(f)) {
+            activeFlagSet.add(f);
+            activeFlags.push(f);
+          }
+        }
+        if (rule.configTargets) {
+          for (const k of Object.keys(rule.configTargets)) cacheKeys.add(k);
+        }
+        if (rule.invalidateKeys) {
+          for (const k of rule.invalidateKeys) cacheKeys.add(k);
+        }
+        if (rule.settingsTargets) {
+          for (const k of Object.keys(rule.settingsTargets)) settingsKeys.add(k);
+        }
+      }
+
+      if (fm && patchedFeatureManagers.has(fm)) {
+        return;
+      }
+
+      let mutated = false;
+      const fmV2 =
+        providerFiber && providerFiber.memoizedProps && typeof providerFiber.memoizedProps.featureManagerV2 === 'object'
+          ? providerFiber.memoizedProps.featureManagerV2
+          : null;
+
+      if (fm) {
+        if (injectCustomFlags(fm.runtimeEnvironment, activeFlags)) mutated = true;
+        if (injectCustomFlags(fm.baselineRuntimeEnvironment, activeFlags)) mutated = true;
+        if (fm.settings) {
+          if (injectCustomFlags(fm.settings.env, activeFlags)) mutated = true;
+          if (injectCustomFlags(fm.settings.runtimeEnvironment, activeFlags)) mutated = true;
+          if (injectCustomFlags(fm.settings.baselineRuntimeEnvironment, activeFlags)) mutated = true;
+        }
+      }
+
+      const featureContainers = [];
+      const settingsContainers = [];
+      if (fm) {
+        if (fm.config) featureContainers.push(fm.config);
+        if (fm.skin) featureContainers.push(fm.skin);
+        if (fm.baselineSkin && fm.baselineSkin !== fm.skin) featureContainers.push(fm.baselineSkin);
+        if (fm.settings && fm.settings.config) settingsContainers.push(fm.settings.config);
+      }
+      if (fmV2) {
+        if (fmV2.features) featureContainers.push(fmV2.features);
+        if (fmV2.outerShell) featureContainers.push(fmV2.outerShell);
+        if (fmV2.platformComponents) featureContainers.push(fmV2.platformComponents);
+        if (fmV2.settings) settingsContainers.push(fmV2.settings);
+      }
+
+      for (const rule of activeRules) {
+        if (rule.configTargets) {
+          for (const [targetKey, patchObj] of Object.entries(rule.configTargets)) {
+            for (const container of featureContainers) {
+              if (patchFeatureConfigEntry(container, targetKey, patchObj, activeFlagSet)) {
+                mutated = true;
+              }
+            }
+          }
+        }
+        if (rule.invalidateKeys) {
+          for (const key of rule.invalidateKeys) {
+            for (const container of featureContainers) {
+              if (patchFeatureConfigEntry(container, key, null, activeFlagSet)) {
+                mutated = true;
+              }
+            }
+          }
+        }
+        if (rule.settingsTargets) {
+          for (const [settingKey, patchObj] of Object.entries(rule.settingsTargets)) {
+            for (const container of settingsContainers) {
+              if (patchFeatureConfigEntry(container, settingKey, patchObj, activeFlagSet)) {
+                mutated = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (fm) {
+        for (const k of cacheKeys) {
+          if (fm.getCache && typeof fm.getCache.delete === 'function') fm.getCache.delete(k);
+          if (fm.baselineCache && typeof fm.baselineCache.delete === 'function') fm.baselineCache.delete(k);
+        }
+        if (fm.settings) {
+          for (const k of settingsKeys) {
+            if (fm.settings.getCache && typeof fm.settings.getCache.delete === 'function') fm.settings.getCache.delete(k);
+            if (fm.settings.baselineCache && typeof fm.settings.baselineCache.delete === 'function') fm.settings.baselineCache.delete(k);
+          }
+        }
+        patchedFeatureManagers.add(fm);
+      }
+
+      if (mutated && providerFiber) {
+        bumpFeatureProviderFiberHook(providerFiber);
+      }
+    }
+
     function runMainWorldPass() {
-      if (hasFeature('windowsTitlebarRedesign')) {
-        try { enableNativeWindowsTitlebarRedesign(); } catch {}
-      }
-      if (hasFeature('conversationForking')) {
-        try { enableNativeConversationForking(); } catch {}
-      }
+      try { applyNativeOptInFeatureOverrides(); } catch {}
       if (hasFeature('viewInFileExplorer')) {
         try { injectOpenInExplorerMenuItem(); } catch {}
       }
@@ -6107,9 +5820,13 @@
       isFeatureEnabled('bottomTerminalDrawer') ||
       isFeatureEnabled('inlineAutocomplete') ||
       isFeatureEnabled('contextUsageIndicator') ||
-      isFeatureEnabled('windowsTitlebarRedesign') ||
-      isFeatureEnabled('conversationForking') ||
       isFeatureEnabled('curatedFeatureFlags') ||
+      isFeatureEnabled('sidebarInboxMode') ||
+      isFeatureEnabled('imageGenDelight') ||
+      isFeatureEnabled('enhancedFileViewer') ||
+      isFeatureEnabled('dictationRework') ||
+      isFeatureEnabled('browserChromeCookieImport') ||
+      isFeatureEnabled('moveConversationToProject') ||
       isFeatureEnabled('runningEmptyIcon');
     if (!needsMainWorld || mainWorldInjected || !g.document || !g.document.body) {
       return;
@@ -6225,7 +5942,28 @@
       `);
     }
 
-    if (isFeatureEnabled('headerSettings')) {
+    if (isFeatureEnabled('logoMenuDirectNav')) {
+      cssParts.push(`
+      /* Hide the redundant 3-item sidebar navigation block (+ New Conversation, Automations, Plugins)
+         unconditionally when Automations, Plugins, and Settings are promoted into the Antigravity logo
+         dropdown, regardless of any previously persisted collapsed:false toggle state. The native buttons
+         stay mounted in the DOM so dropdown clicks still invoke Antigravity's React handlers cleanly. */
+      [data-testid="sidebar-navigation-items"],
+      div.px-2:has(> [data-testid="sidebar-navigation-items"]),
+      [${ATTR_NAV_BLOCK}="true"] {
+        display: none !important;
+      }
+      [role="navigation"][aria-label="Sidebar"] > div.mb-3:first-child {
+        margin-bottom: 0 !important;
+      }
+      div.px-2:has(> [data-testid="sidebar-navigation-items"]) + div.mt-3,
+      [${ATTR_NAV_BLOCK}="true"] + div.mt-3 {
+        margin-top: 0 !important;
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('headerSettings') || isFeatureEnabled('logoMenuDirectNav')) {
       cssParts.push(`
       /* 3. Hide the bottom Settings footer bar in the left sidebar so Conversations extends to the bottom.
          Use bounded child combinators (> and > div >) so we avoid expensive subtree :has() invalidation on
@@ -6256,8 +5994,22 @@
       button[data-testid="sidebar-search-button"] {
         display: none !important;
       }
+      `);
+    }
 
-      button[data-testid="${HEADER_NEW_CONVO_TEST_ID}"] {
+    if (hasSidebarRowNewConvo()) {
+      cssParts.push(`
+      /* Keep the top-left header bar lean whenever the left sidebar is open (aria-expanded="true"),
+         even while scrolling past the virtualized top section header, since the sidebar row hosts
+         its own compact New Conversation button right after Create New Project and Customize Sidebar.
+         The instant the user hides the sidebar (aria-expanded="false"), the top-bar New Conversation
+         button appears automatically. */
+      div:has(> button[data-testid="sidebar-toggle"][aria-expanded="true"]) > button[data-testid="${HEADER_NEW_CONVO_TEST_ID}"] {
+        display: none !important;
+      }
+
+      button[data-testid="${HEADER_NEW_CONVO_TEST_ID}"],
+      button[data-testid="${SIDEBAR_ROW_NEW_CONVO_TEST_ID}"] {
         -webkit-app-region: no-drag !important;
         position: relative;
       }
@@ -6439,7 +6191,11 @@
       `);
     }
 
-    if (isFeatureEnabled('sidebarNavCollapse') || isFeatureEnabled('headerSettings')) {
+    if (
+      isFeatureEnabled('sidebarNavCollapse') ||
+      isFeatureEnabled('headerSettings') ||
+      hasSidebarRowNewConvo()
+    ) {
       cssParts.push(`
       /* Native-matched floating tooltip */
       #${TOOLTIP_ELEMENT_ID} {
@@ -6569,6 +6325,60 @@
       `);
     }
 
+    if (isFeatureEnabled('removeInsetShellBorder')) {
+      cssParts.push(`
+      /* Remove Antigravity 2.39.0's native .agy-inset-shell 8px outer frame, 12px rounded
+         corners, and 0.5px inset border so the workspace and side panel sit flush edge-to-edge. */
+      .agy-inset-shell,
+      .dark .agy-inset-shell {
+        --card-gap: 0px !important;
+        --card-radius: 0px !important;
+        --card-edge: transparent !important;
+      }
+      .agy-sheet[data-sheet-inset] [data-main-content-body],
+      .agy-inset-shell [data-side-panel-body],
+      .agy-sheet[data-sheet-inset] [data-main-content-body] .agy-layout-vars,
+      .agy-inset-shell [data-side-panel-body] .agy-layout-vars,
+      .agy-sheet[data-sidebar-closed] [data-main-content-body],
+      .agy-sheet[data-sidebar-closed] [data-main-content-body] .agy-layout-vars,
+      .agy-sheet[data-sidebar-closed][data-side-panel-maximized] [data-side-panel-body],
+      .agy-sheet[data-sidebar-closed][data-side-panel-maximized] [data-side-panel-body] .agy-layout-vars {
+        --card-gap-left: 0px !important;
+        --card-gap-right: 0px !important;
+        margin: 0 !important;
+        border-radius: 0 !important;
+      }
+      .agy-sheet[data-sheet-inset] [data-main-content-body]::after,
+      .agy-inset-shell [data-side-panel-body]::after,
+      .agy-sheet[data-sheet-inset] [data-hoisted-slot-rim='side'],
+      [data-split-panes] .agy-sheet[data-sheet-inset] [data-tiling-pane]::after,
+      [data-split-panes] .agy-sheet[data-sheet-inset] [data-main-content-body] > [data-testid='bottom-terminal-panel']::after {
+        box-shadow: none !important;
+      }
+      body:not([data-has-browser-hole="true"]) .agy-sheet[data-sheet-inset],
+      body:not([data-has-browser-hole="true"]) .agy-sheet[data-sheet-inset] [data-main-content-header],
+      body:not([data-has-browser-hole="true"]) .agy-inset-shell > div.right-0 > div {
+        background-color: var(--background) !important;
+      }
+      body:not([data-has-browser-hole="true"]) [data-split-panes] .agy-sheet[data-sheet-inset] [data-tiling-pane] [data-testid='pane-titlebar-toolbar'] {
+        --background: inherit !important;
+        --color-background: inherit !important;
+        background-color: var(--background) !important;
+      }
+      body:not([data-has-browser-hole="true"]) .agy-inset-shell > div.right-0 > div [data-testid="right-cluster-fade"] {
+        background-image: linear-gradient(to right, transparent, var(--background)) !important;
+      }
+      .agy-sheet[data-sheet-inset]:not([data-sidebar-closed]) {
+        border-left: 1px solid var(--border);
+      }
+      body:not([data-has-browser-hole="true"]) .agy-inset-shell [data-side-panel-strip] {
+        background-color: var(--background) !important;
+        border-bottom: 1px solid var(--border) !important;
+        box-shadow: none !important;
+      }
+      `);
+    }
+
     if (isFeatureEnabled('performanceMode')) {
       cssParts.push(`
       /* 8. Optional performance mode: strip expensive 20px-40px backdrop-filter blur and ambient
@@ -6613,10 +6423,12 @@
 
   /**
    * Wraps a Google Material Symbols SVG path (`viewBox="0 -960 960 960"`) in Antigravity's
-   * exact `qVa` + `lt` `18x18` span hierarchy with `pointer-events-none`.
+   * exact `qVa` + `lt` span hierarchy with `pointer-events-none` at `sizePx` (default 18px
+   * for top-header `icon-lg` buttons, or 16px for sidebar `icon-sm` row buttons).
    */
-  function wrapNativeMaterialIcon(pathData) {
-    return `<span class="pointer-events-none relative flex items-center justify-center" style="width: 18px; height: 18px;"><span class="pointer-events-none absolute inset-0 flex items-center justify-center"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 -960 960 960" fill="currentColor" class="pointer-events-none outline-none"><path d="${pathData}"></path></svg></span></span>`;
+  function wrapNativeMaterialIcon(pathData, sizePx) {
+    const sz = sizePx || 18;
+    return `<span class="pointer-events-none relative flex items-center justify-center" style="width: ${sz}px; height: ${sz}px;"><span class="pointer-events-none absolute inset-0 flex items-center justify-center"><svg xmlns="http://www.w3.org/2000/svg" width="${sz}" height="${sz}" viewBox="0 -960 960 960" fill="currentColor" class="pointer-events-none outline-none"><path d="${pathData}"></path></svg></span></span>`;
   }
 
   /**
@@ -6633,13 +6445,13 @@
   }
 
   /**
-   * Returns the inner HTML for the top-header New Conversation button using Antigravity's native
+   * Returns the inner HTML for New Conversation buttons using Antigravity's native
    * `ChatAddOnIcon` (`hOa`, the exact `chat_add_on` icon mapped to `openNewConversation`).
    */
-  function getNewConversationIconSvg() {
+  function getNewConversationIconSvg(sizePx) {
     const chatAddOnIconPath =
       'M130-184.23V-757.69q0-29.83 21.24-51.07T202.31-830H677.69q29.83,0 51.07,21.24T750-757.69v199.54q-7.5-1.23-15-1.54T720-560t-15,0.31t-15,1.54V-757.69q0-5.39-3.46-8.85T677.69-770H202.31q-5.39,0-8.85,3.46T190-757.69V-350H481.85q-1.23,7.5-1.54,15T480-320t0.31,15t1.54,15H235.77L130-184.23ZM282.31-610H597.69v-60H282.31v60Zm0,160H477.69v-60H282.31v60ZM690-170V-290H570v-60H690V-470h60v120H870v60H750v120H690ZM190-350V-757.69q0-5.39 0-8.85t0-3.46t0,3.46t0,8.85v199.54q0,30.77 0,86T190-350Z';
-    return wrapNativeMaterialIcon(chatAddOnIconPath);
+    return wrapNativeMaterialIcon(chatAddOnIconPath, sizePx || 18);
   }
 
   /**
@@ -6790,7 +6602,11 @@
     const rect = buttonEl.getBoundingClientRect();
     if (rect.width <= 0 && rect.height <= 0) return;
     const tipWidth = tooltip.offsetWidth || 120;
-    const topPx = Math.round(rect.bottom + 6);
+    const tipHeight = tooltip.offsetHeight || 26;
+    const placeAbove = buttonEl.getAttribute('data-testid') === SIDEBAR_ROW_NEW_CONVO_TEST_ID;
+    const topPx = placeAbove
+      ? Math.max(8, Math.round(rect.top - tipHeight - 6))
+      : Math.round(rect.bottom + 6);
     const maxLeft = Math.max(8, Math.round((g.innerWidth || 1280) - tipWidth - 8));
     const leftPx = Math.max(8, Math.min(maxLeft, Math.round(rect.left + rect.width / 2 - tipWidth / 2)));
     tooltip.style.top = `${topPx}px`;
@@ -6855,7 +6671,17 @@
         continue;
       }
       btn.setAttribute('aria-label', 'New Conversation');
-      btn.innerHTML = getNewConversationIconSvg();
+      btn.innerHTML = getNewConversationIconSvg(18);
+    }
+
+    // 2b. Ensure sidebar-row New Conversation button(s) have their compact 16px ChatAddOn icon and ARIA label
+    const sidebarNewConvoButtons = doc.querySelectorAll(`button[data-testid="${SIDEBAR_ROW_NEW_CONVO_TEST_ID}"]`);
+    for (const btn of sidebarNewConvoButtons) {
+      if (btn.childElementCount > 0) {
+        continue;
+      }
+      btn.setAttribute('aria-label', 'New Conversation');
+      btn.innerHTML = getNewConversationIconSvg(16);
     }
 
     // 3. Ensure top-header Settings button(s) have their icon and ARIA label
@@ -6899,8 +6725,32 @@
   }
 
   /**
+   * Shared Settings trigger: clicks the hidden native `[data-testid="settings-button"]` when
+   * mounted in the DOM, falling back to Antigravity's native `Ctrl+,` (`Cmd+,` on macOS) shortcut.
+   */
+  function triggerOpenSettings(doc) {
+    if (!doc) return;
+    const nativeSettingsBtn = doc.querySelector('[data-testid="settings-button"]');
+    if (nativeSettingsBtn && typeof nativeSettingsBtn.click === 'function') {
+      nativeSettingsBtn.click();
+      return;
+    }
+
+    const isMac = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
+    const evt = new g.KeyboardEvent('keydown', {
+      key: ',',
+      code: 'Comma',
+      ctrlKey: !isMac,
+      metaKey: isMac,
+      bubbles: true,
+      cancelable: true
+    });
+    doc.dispatchEvent(evt);
+  }
+
+  /**
    * Opens Antigravity's Settings view by delegating to the native `[data-testid="settings-button"]`
-   * (with a synthetic `Ctrl+,` fallback if the sidebar button is not currently in the DOM).
+   * (with a synthetic `Ctrl+,` / `Cmd+,` fallback if the sidebar button is not currently in the DOM).
    */
   function openSettingsFromHeader(event) {
     if (event) {
@@ -6908,24 +6758,7 @@
       event.stopPropagation();
     }
     hideTooltip();
-    const doc = g.document;
-    if (!doc) return;
-
-    const nativeSettingsBtn = doc.querySelector('[data-testid="settings-button"]');
-    if (nativeSettingsBtn && typeof nativeSettingsBtn.click === 'function') {
-      nativeSettingsBtn.click();
-      return;
-    }
-
-    // Fallback: dispatch the native `Ctrl+,` settings.open shortcut
-    const evt = new g.KeyboardEvent('keydown', {
-      key: ',',
-      code: 'Comma',
-      ctrlKey: true,
-      bubbles: true,
-      cancelable: true
-    });
-    doc.dispatchEvent(evt);
+    triggerOpenSettings(g.document);
   }
 
   /**
@@ -6979,14 +6812,106 @@
   }
 
   /**
+   * Mounts a compact 16px `ChatAddOnIcon` New Conversation button
+   * (`[data-testid="sidebar-row-new-conversation-button"]`) inside Antigravity's native
+   * `[data-testid="section-hover-reveal"]` span right after `Create New Project` and to the
+   * left of `[data-testid="customize-sidebar-button"]`, producing left-to-right order:
+   * [Create New Project (hover)] -> [New Conversation (hover)] -> [Customize Sidebar (far right)].
+   */
+  function mountSidebarRowNewConvoButton(doc) {
+    if (!doc) return;
+    if (!hasSidebarRowNewConvo()) {
+      for (const staleBtn of doc.querySelectorAll(`button[data-testid="${SIDEBAR_ROW_NEW_CONVO_TEST_ID}"]`)) {
+        staleBtn.remove();
+      }
+      return;
+    }
+
+    const customizeBtn =
+      doc.querySelector('[role="navigation"][aria-label="Sidebar"] button[data-testid="customize-sidebar-button"]') ||
+      doc.querySelector('button[data-testid="customize-sidebar-button"]');
+
+    if (!customizeBtn || !customizeBtn.parentElement) {
+      for (const staleBtn of doc.querySelectorAll(`button[data-testid="${SIDEBAR_ROW_NEW_CONVO_TEST_ID}"]`)) {
+        staleBtn.remove();
+      }
+      return;
+    }
+
+    const container = customizeBtn.parentElement;
+    // Prefer Antigravity's native `section-hover-reveal` span (which already wraps `Create New Project`
+    // with `opacity-0 group-hover/section-header:opacity-100`) so both creation buttons reveal in sync
+    // while keeping `Customize Sidebar` permanently anchored on the far right.
+    const hoverRevealSpan = container.querySelector('[data-testid="section-hover-reveal"]');
+    const targetParent = hoverRevealSpan || container;
+    const needsOwnHoverClasses = !hoverRevealSpan;
+
+    let rowBtn = container.querySelector(`button[data-testid="${SIDEBAR_ROW_NEW_CONVO_TEST_ID}"]`);
+    if (!rowBtn) {
+      rowBtn = doc.createElement('button');
+      rowBtn.type = 'button';
+      rowBtn.setAttribute('data-testid', SIDEBAR_ROW_NEW_CONVO_TEST_ID);
+      rowBtn.setAttribute('aria-label', 'New Conversation');
+
+      // Mirror Customize Sidebar's native `icon-sm` classes while stripping any open-popover
+      // active fill (`bg-sidebar-secondary` / `text-foreground`) so rest state stays clean.
+      const fallbackClasses =
+        'agy-button agy-button-icon-sm inline-flex items-center font-medium transition-colors select-none outline-none cursor-pointer justify-center disabled:opacity-50 h-6 w-6 shrink-0 rounded-md bg-transparent text-muted-foreground hover:bg-sidebar-secondary hover:text-foreground focus-visible:text-foreground focus-visible:bg-sidebar-secondary';
+      const baseClasses = customizeBtn.className
+        ? customizeBtn.className
+            .split(/\s+/)
+            .filter((cls) => cls && cls !== 'bg-sidebar-secondary' && cls !== 'text-foreground')
+            .join(' ')
+        : fallbackClasses;
+      rowBtn.className = needsOwnHoverClasses
+        ? `${baseClasses} opacity-0 group-hover/section-header:opacity-100 group-focus-within/section-header:opacity-100 transition-opacity duration-100`
+        : baseClasses;
+      rowBtn.style.webkitAppRegion = 'no-drag';
+      rowBtn.innerHTML = getNewConversationIconSvg(16);
+
+      rowBtn.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+      });
+      rowBtn.addEventListener('click', openNewConversationFromHeader);
+      rowBtn.addEventListener('mouseenter', () => {
+        if (tooltipTimer) clearTimeout(tooltipTimer);
+        tooltipTimer = setTimeout(() => showTooltip(rowBtn, 'new-conversation'), 260);
+      });
+      rowBtn.addEventListener('mouseleave', hideTooltip);
+      rowBtn.addEventListener('blur', hideTooltip);
+    }
+
+    if (hoverRevealSpan) {
+      if (rowBtn.parentElement !== hoverRevealSpan || hoverRevealSpan.lastElementChild !== rowBtn) {
+        hoverRevealSpan.appendChild(rowBtn);
+      }
+    } else if (rowBtn.parentElement !== container || rowBtn.nextElementSibling !== customizeBtn) {
+      container.insertBefore(rowBtn, customizeBtn);
+    }
+
+    // Remove any orphaned duplicates left behind from virtualized/switched section headers.
+    for (const btn of doc.querySelectorAll(`button[data-testid="${SIDEBAR_ROW_NEW_CONVO_TEST_ID}"]`)) {
+      if (btn !== rowBtn) {
+        btn.remove();
+      }
+    }
+  }
+
+  /**
    * Mounts `[data-testid="header-new-conversation-button"]`,
    * `[data-testid="sidebar-nav-collapse-toggle"]` (visibility eye toggle), and/or
    * `[data-testid="header-settings-button"]` (Settings gear icon) inside the top-left
    * header button container (`div.flex.items-center`) based on active feature toggles.
    */
   function ensureButtonsInContainer(container, referenceButton) {
-    const wantNewConvo = isFeatureEnabled('swapSearchAndNewConversation');
-    const wantToggle = isFeatureEnabled('sidebarNavCollapse');
+    const wantNewConvo = hasSidebarRowNewConvo();
+    // When `logoMenuDirectNav` is enabled, Automations and Plugins live in the Antigravity logo
+    // dropdown and the redundant eye toggle stays out of the top bar, while `Settings` remains
+    // directly beside the default top-left Search button (`Logo, Sidebar Toggle, Back, Forward, Search, Settings`).
+    const wantToggle =
+      isFeatureEnabled('sidebarNavCollapse') &&
+      !isFeatureEnabled('sidebarToggleInLogoMenu') &&
+      !isFeatureEnabled('logoMenuDirectNav');
     const wantSettings = isFeatureEnabled('headerSettings');
 
     let newConvoBtn = container.querySelector(`button[data-testid="${HEADER_NEW_CONVO_TEST_ID}"]`);
@@ -7028,11 +6953,11 @@
     }
 
     // Keep enabled custom buttons at the far right of the button cluster in deterministic order:
-    // [Sidebar Toggle] -> [New Conversation] -> [Visibility Eye Toggle] -> [Settings (gear)]
+    // [Sidebar Toggle] -> [Settings (gear) beside Search] -> [New Conversation (when sidebar hidden)]
     const orderedButtons = [];
-    if (newConvoBtn) orderedButtons.push(newConvoBtn);
     if (toggleBtn) orderedButtons.push(toggleBtn);
     if (settingsBtn) orderedButtons.push(settingsBtn);
+    if (newConvoBtn) orderedButtons.push(newConvoBtn);
 
     let needsReorder = false;
     if (orderedButtons.length > 0) {
@@ -7055,6 +6980,9 @@
   let lastChangelogOpenTs = 0;
   let lastNewConvoOpenTs = 0;
   let lastSearchOpenTs = 0;
+  let lastAutomationsOpenTs = 0;
+  let lastPluginsOpenTs = 0;
+  let lastSidebarNavMenuToggleTs = 0;
 
   /**
    * Dispatches `Escape` to dismiss an open Base UI (`app-logo-menu`) or legacy `Z4` dropdown menu.
@@ -7234,6 +7162,139 @@
   }
 
   /**
+   * Toggles the collapsible sidebar navigation section (`New Conversation`, `Automations`,
+   * `Customizations`) from inside the top-left Antigravity logo dropdown or legacy menu bar,
+   * then dismisses the open menu cleanly.
+   */
+  function toggleSidebarNavFromMenu(event) {
+    if (event) {
+      if ((event.type === 'pointerdown' || event.type === 'mousedown') && typeof event.button === 'number' && event.button !== 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    const now = Date.now();
+    if (now - lastSidebarNavMenuToggleTs < 500) {
+      return;
+    }
+    lastSidebarNavMenuToggleTs = now;
+
+    toggleSidebarNav();
+    closeOpenAppMenus(g.document);
+  }
+
+  /**
+   * Finds Antigravity's native `[data-testid="automations-button"]` inside the sidebar
+   * (remains mounted in the DOM even when hidden by `sidebarNavCollapse`).
+   */
+  function findNativeAutomationsButton(doc) {
+    if (!doc) return null;
+    return doc.querySelector('[data-testid="automations-button"]');
+  }
+
+  /**
+   * Finds Antigravity's native Plugins / Customizations navigation control inside
+   * `[data-testid="sidebar-navigation-items"]` (`[data-testid="plugins-button"]` in Onyx
+   * theme, or the `/customizations` link/button on legacy themes).
+   */
+  function findNativePluginsButton(doc) {
+    if (!doc) return null;
+    const byTestId = doc.querySelector('[data-testid="plugins-button"]');
+    if (byTestId) return byTestId;
+    const navItems = doc.querySelector('[data-testid="sidebar-navigation-items"]');
+    if (!navItems) return null;
+    const byHref = navItems.querySelector('a[href*="/customizations"]');
+    if (byHref) return byHref;
+    const candidates = navItems.querySelectorAll('a, button, [role="button"]');
+    for (const el of candidates) {
+      const txt = (el.textContent || '').trim();
+      if (txt === 'Plugins' || txt === 'Customizations') {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolves whether the current Antigravity theme labels the route `Plugins` or `Customizations`.
+   */
+  function resolvePluginsMenuLabel(doc) {
+    const nativeBtn = findNativePluginsButton(doc);
+    if (nativeBtn) {
+      if (nativeBtn.getAttribute('data-testid') === 'plugins-button') {
+        return 'Plugins';
+      }
+      const txt = (nativeBtn.textContent || '').trim();
+      if (txt.startsWith('Customizations')) return 'Customizations';
+      if (txt.startsWith('Plugins')) return 'Plugins';
+    }
+    return 'Plugins';
+  }
+
+  /**
+   * Opens Antigravity's Automations view directly from the Antigravity logo dropdown or legacy
+   * menu bar by closing the menu and clicking the hidden native `[data-testid="automations-button"]`.
+   */
+  function openAutomationsFromMenu(event) {
+    if (event) {
+      if ((event.type === 'pointerdown' || event.type === 'mousedown') && typeof event.button === 'number' && event.button !== 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    const now = Date.now();
+    if (now - lastAutomationsOpenTs < 500) {
+      return;
+    }
+    lastAutomationsOpenTs = now;
+
+    const doc = g.document;
+    closeOpenAppMenus(doc);
+    if (!doc) return;
+
+    const scheduleFn = typeof g.setTimeout === 'function' ? g.setTimeout.bind(g) : setTimeout;
+    scheduleFn(() => {
+      const nativeBtn = findNativeAutomationsButton(doc);
+      if (nativeBtn && typeof nativeBtn.click === 'function') {
+        nativeBtn.click();
+      }
+    }, 20);
+  }
+
+  /**
+   * Opens Antigravity's Plugins / Customizations view directly from the Antigravity logo dropdown
+   * or legacy menu bar by closing the menu and clicking the hidden native Plugins/Customizations button.
+   */
+  function openPluginsFromMenu(event) {
+    if (event) {
+      if ((event.type === 'pointerdown' || event.type === 'mousedown') && typeof event.button === 'number' && event.button !== 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    const now = Date.now();
+    if (now - lastPluginsOpenTs < 500) {
+      return;
+    }
+    lastPluginsOpenTs = now;
+
+    const doc = g.document;
+    closeOpenAppMenus(doc);
+    if (!doc) return;
+
+    const scheduleFn = typeof g.setTimeout === 'function' ? g.setTimeout.bind(g) : setTimeout;
+    scheduleFn(() => {
+      const nativeBtn = findNativePluginsButton(doc);
+      if (nativeBtn && typeof nativeBtn.click === 'function') {
+        nativeBtn.click();
+      }
+    }, 20);
+  }
+
+  /**
    * Creates a native-matched Base UI `Menu.Item` `<div role="menuitem">` for `[data-testid="app-logo-menu"]`,
    * mirroring `data-highlighted` hover/focus states and capture-phase click handling so Base UI's
    * outside-press dismissal never drops clicks.
@@ -7310,9 +7371,9 @@
 
       // 1a. Inject `Search` (swapped from top-left header) or legacy `New Conversation` directly above `File`
       const fileTrigger = logoMenu.querySelector('[data-testid="app-logo-menu-file-trigger"]');
+      const isMac = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
       if (isFeatureEnabled('swapSearchAndNewConversation')) {
         if (fileTrigger && fileTrigger.parentElement && !logoMenu.querySelector(`[${ATTR_SEARCH_OPTION}="true"]`)) {
-          const isMac = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
           const searchItem = createAppLogoMenuItem(
             doc,
             'Search',
@@ -7335,6 +7396,65 @@
             openNewConversationFromMenu
           );
           fileTrigger.parentElement.insertBefore(newConvoItem, fileTrigger);
+        }
+      }
+
+      // 1a-2. Inject direct `Automations` and `Plugins`/`Customizations` items right after `Search`
+      //       (above `File`), or fall back to the `Show/Hide Sidebar Menu` toggle when `logoMenuDirectNav` is off.
+      if (isFeatureEnabled('logoMenuDirectNav')) {
+        if (fileTrigger && fileTrigger.parentElement) {
+          if (!logoMenu.querySelector(`[${ATTR_AUTOMATIONS_OPTION}="true"]`)) {
+            const automationsItem = createAppLogoMenuItem(
+              doc,
+              'Automations',
+              checkUpdatesItem,
+              ATTR_AUTOMATIONS_OPTION,
+              LOGO_MENU_AUTOMATIONS_TEST_ID,
+              openAutomationsFromMenu
+            );
+            // Mirror native credential warning/error dot if present on the hidden Automations button.
+            const statusDot = doc.querySelector('[data-testid="automations-button"] [data-testid="automations-status-dot"]');
+            if (statusDot) {
+              const status = statusDot.getAttribute('data-status');
+              const dot = doc.createElement('span');
+              dot.className = `ml-auto h-2 w-2 shrink-0 rounded-full ${status === 'expired' ? 'bg-error' : 'bg-warning'}`;
+              automationsItem.appendChild(dot);
+            }
+            fileTrigger.parentElement.insertBefore(automationsItem, fileTrigger);
+          }
+
+          if (!logoMenu.querySelector(`[${ATTR_PLUGINS_OPTION}="true"]`)) {
+            const pluginsItem = createAppLogoMenuItem(
+              doc,
+              resolvePluginsMenuLabel(doc),
+              checkUpdatesItem,
+              ATTR_PLUGINS_OPTION,
+              LOGO_MENU_PLUGINS_TEST_ID,
+              openPluginsFromMenu
+            );
+            fileTrigger.parentElement.insertBefore(pluginsItem, fileTrigger);
+          }
+        }
+      } else if (isFeatureEnabled('sidebarNavCollapse') && isFeatureEnabled('sidebarToggleInLogoMenu')) {
+        const toggleLabel = isCollapsed ? 'Show Sidebar Menu' : 'Hide Sidebar Menu';
+        const existingToggleItem = logoMenu.querySelector(`[${ATTR_SIDEBAR_TOGGLE_OPTION}="true"]`);
+        if (existingToggleItem) {
+          const labelSpan = existingToggleItem.firstElementChild;
+          if (labelSpan && labelSpan.textContent !== toggleLabel) {
+            labelSpan.textContent = toggleLabel;
+          }
+        } else if (fileTrigger && fileTrigger.parentElement) {
+          const toggleShortcut = `${isMac ? 'Cmd+Opt+' : 'Ctrl+Alt+'}${SHORTCUT_KEY.toUpperCase()}`;
+          const toggleItem = createAppLogoMenuItem(
+            doc,
+            toggleLabel,
+            checkUpdatesItem,
+            ATTR_SIDEBAR_TOGGLE_OPTION,
+            LOGO_MENU_SIDEBAR_TOGGLE_TEST_ID,
+            toggleSidebarNavFromMenu,
+            toggleShortcut
+          );
+          fileTrigger.parentElement.insertBefore(toggleItem, fileTrigger);
         }
       }
 
@@ -7373,8 +7493,14 @@
     for (const optBtn of options) {
       const text = optBtn.textContent ? optBtn.textContent.trim() : '';
 
-      // 1. Antigravity menu -> inject Search fallback at top and Changelog below Version X.Y.Z
-      if ((isFeatureEnabled('changelogMenuItem') || isFeatureEnabled('swapSearchAndNewConversation')) && text.startsWith('Version ')) {
+      // 1. Antigravity menu -> inject Search / direct nav (or Sidebar Menu toggle) at top and Changelog below Version X.Y.Z
+      if (
+        (isFeatureEnabled('changelogMenuItem') ||
+          isFeatureEnabled('swapSearchAndNewConversation') ||
+          isFeatureEnabled('logoMenuDirectNav') ||
+          (isFeatureEnabled('sidebarNavCollapse') && isFeatureEnabled('sidebarToggleInLogoMenu'))) &&
+        text.startsWith('Version ')
+      ) {
         const versionRow = optBtn.parentElement;
         const dropdownMenu = versionRow ? versionRow.parentElement : null;
         if (versionRow && dropdownMenu) {
@@ -7386,8 +7512,8 @@
             ? siblingInteractiveBtn.className
             : 'w-full px-3 py-1.5 text-left text-sm transition-colors flex justify-between items-center duration-100 select-none outline-none cursor-default hover:bg-secondary';
 
+          const isMacLegacy = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
           if (isFeatureEnabled('swapSearchAndNewConversation') && !dropdownMenu.querySelector(`button[${ATTR_SEARCH_OPTION}="true"]`)) {
-            const isMac = typeof g.navigator !== 'undefined' && /mac/i.test(g.navigator.platform || g.navigator.userAgent || '');
             const searchRow = doc.createElement('div');
             const searchBtn = doc.createElement('button');
             searchBtn.type = 'button';
@@ -7395,10 +7521,54 @@
             searchBtn.setAttribute(ATTR_SEARCH_OPTION, 'true');
             searchBtn.className = optionClasses;
             searchBtn.innerHTML =
-              `<span>Search</span><span class="agy-menu-kbd ml-4 text-xs text-muted-foreground font-sans">${isMac ? 'Cmd+K' : 'Ctrl+K'}</span>`;
+              `<span>Search</span><span class="agy-menu-kbd ml-4 text-xs text-muted-foreground font-sans">${isMacLegacy ? 'Cmd+K' : 'Ctrl+K'}</span>`;
             searchBtn.addEventListener('click', openSearchFromMenu);
             searchRow.appendChild(searchBtn);
             dropdownMenu.insertBefore(searchRow, dropdownMenu.firstElementChild);
+          }
+
+          if (isFeatureEnabled('logoMenuDirectNav')) {
+            if (!dropdownMenu.querySelector(`button[${ATTR_AUTOMATIONS_OPTION}="true"]`)) {
+              const autoRow = doc.createElement('div');
+              const autoBtn = doc.createElement('button');
+              autoBtn.type = 'button';
+              autoBtn.setAttribute('data-testid', 'title-menu-bar-option');
+              autoBtn.setAttribute(ATTR_AUTOMATIONS_OPTION, 'true');
+              autoBtn.className = optionClasses;
+              autoBtn.innerHTML = '<span>Automations</span>';
+              autoBtn.addEventListener('click', openAutomationsFromMenu);
+              autoRow.appendChild(autoBtn);
+              dropdownMenu.insertBefore(autoRow, versionRow);
+            }
+            if (!dropdownMenu.querySelector(`button[${ATTR_PLUGINS_OPTION}="true"]`)) {
+              const pluginsRow = doc.createElement('div');
+              const pluginsBtn = doc.createElement('button');
+              pluginsBtn.type = 'button';
+              pluginsBtn.setAttribute('data-testid', 'title-menu-bar-option');
+              pluginsBtn.setAttribute(ATTR_PLUGINS_OPTION, 'true');
+              pluginsBtn.className = optionClasses;
+              pluginsBtn.innerHTML = `<span>${resolvePluginsMenuLabel(doc)}</span>`;
+              pluginsBtn.addEventListener('click', openPluginsFromMenu);
+              pluginsRow.appendChild(pluginsBtn);
+              dropdownMenu.insertBefore(pluginsRow, versionRow);
+            }
+          } else if (
+            isFeatureEnabled('sidebarNavCollapse') &&
+            isFeatureEnabled('sidebarToggleInLogoMenu') &&
+            !dropdownMenu.querySelector(`button[${ATTR_SIDEBAR_TOGGLE_OPTION}="true"]`)
+          ) {
+            const toggleRow = doc.createElement('div');
+            const toggleBtn = doc.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.setAttribute('data-testid', 'title-menu-bar-option');
+            toggleBtn.setAttribute(ATTR_SIDEBAR_TOGGLE_OPTION, 'true');
+            toggleBtn.className = optionClasses;
+            const legacyToggleLabel = isCollapsed ? 'Show Menus' : 'Hide Menus';
+            toggleBtn.innerHTML =
+              `<span>${legacyToggleLabel}</span><span class="agy-menu-kbd ml-4 text-xs text-muted-foreground font-sans">${isMacLegacy ? 'Cmd+Opt+' : 'Ctrl+Alt+'}${SHORTCUT_KEY.toUpperCase()}</span>`;
+            toggleBtn.addEventListener('click', toggleSidebarNavFromMenu);
+            toggleRow.appendChild(toggleBtn);
+            dropdownMenu.insertBefore(toggleRow, versionRow);
           }
 
           if (isFeatureEnabled('changelogMenuItem') && !dropdownMenu.querySelector(`button[${ATTR_CHANGELOG_OPTION}="true"]`)) {
@@ -8130,14 +8300,20 @@
     ensureMainWorldBridgeInjected();
     syncLogoMenuAttribute(doc);
 
-    if (isFeatureEnabled('sidebarNavCollapse') || isFeatureEnabled('headerSettings')) {
+    if (
+      isFeatureEnabled('sidebarNavCollapse') ||
+      isFeatureEnabled('headerSettings') ||
+      isFeatureEnabled('logoMenuDirectNav')
+    ) {
       tagStructuralTargets();
     }
     if (
       isFeatureEnabled('changelogMenuItem') ||
       isFeatureEnabled('viewMenuEnhancements') ||
       isFeatureEnabled('logoMenuNewConversation') ||
-      isFeatureEnabled('swapSearchAndNewConversation')
+      isFeatureEnabled('swapSearchAndNewConversation') ||
+      isFeatureEnabled('logoMenuDirectNav') ||
+      (isFeatureEnabled('sidebarNavCollapse') && isFeatureEnabled('sidebarToggleInLogoMenu'))
     ) {
       injectChangelogMenuItem();
     }
@@ -8145,10 +8321,12 @@
       mountExactScheduleRunNowUI();
     }
 
+    mountSidebarRowNewConvoButton(doc);
+
     if (
       !isFeatureEnabled('sidebarNavCollapse') &&
       !isFeatureEnabled('headerSettings') &&
-      !isFeatureEnabled('swapSearchAndNewConversation')
+      !hasSidebarRowNewConvo()
     ) {
       return;
     }
@@ -8406,9 +8584,6 @@
           ['enable-aux-pane-redesign', true],
           ['enable-jetbox-terminal-v2', true],
           ['enable-bottom-terminal-panel', true],
-          ['enable-conversation-forking', isFeatureEnabled('conversationForking')],
-          ['enable-fork-at-historical-step', isFeatureEnabled('conversationForking')],
-          ['enable-fork-in-new-worktree', isFeatureEnabled('conversationForking')],
           ['enable-side-question-rework', true]
         ];
         ls.removeItem('agy.contextWindowLimit.v1');
@@ -8532,41 +8707,65 @@
           }
         }
 
-        // Independently sync the 3 external conversation-forking flags when `conversationForking`
-        // is enabled without turning on the rest of `curatedFeatureFlags`, and cleanly strip them
-        // if toggled back off while `curatedFeatureFlags` is disabled.
-        const CONVERSATION_FORK_FLAGS = [
-          'enable-conversation-forking',
-          'enable-fork-at-historical-step',
-          'enable-fork-in-new-worktree'
-        ];
-        if (isFeatureEnabled('conversationForking')) {
-          for (const fk of CONVERSATION_FORK_FLAGS) {
-            if (current[fk] !== true) {
-              current[fk] = true;
-              changed = true;
+        // Seed Inbox Mode preference once when `sidebarInboxMode` is enabled without overwriting
+        // an explicit false choice toggled later inside Customize Sidebar.
+        if (isFeatureEnabled('sidebarInboxMode')) {
+          const inboxSeedKey = 'agy.sidebarInboxModeSeeded.v1';
+          const alreadySeededInbox =
+            (diskItems && (diskItems[inboxSeedKey] === 'true' || diskItems[inboxSeedKey] === true)) ||
+            ls.getItem(inboxSeedKey) === 'true';
+          if (!alreadySeededInbox) {
+            ls.setItem(inboxSeedKey, 'true');
+            diskUpdates[inboxSeedKey] = 'true';
+            hasDiskUpdates = true;
+            const currentInboxDisk = diskItems ? diskItems.sidebar_inbox_mode : undefined;
+            const currentInboxLs = ls.getItem('sidebar_inbox_mode');
+            if (
+              currentInboxDisk !== 'false' &&
+              currentInboxDisk !== false &&
+              currentInboxLs !== 'false'
+            ) {
+              ls.setItem('sidebar_inbox_mode', 'true');
+              ls.setItem('agy.sidebarInboxMode.pendingMainSync.v1', 'true');
+              diskUpdates.sidebar_inbox_mode = 'true';
             }
           }
-        } else if (!isFeatureEnabled('curatedFeatureFlags')) {
-          for (const fk of CONVERSATION_FORK_FLAGS) {
+        } else {
+          const inboxSeedKey = 'agy.sidebarInboxModeSeeded.v1';
+          const hadInboxSeed =
+            (diskItems && (diskItems[inboxSeedKey] === 'true' || diskItems[inboxSeedKey] === true)) ||
+            ls.getItem(inboxSeedKey) === 'true' ||
+            (diskItems && (diskItems.sidebar_inbox_mode === 'true' || diskItems.sidebar_inbox_mode === true)) ||
+            ls.getItem('sidebar_inbox_mode') === 'true';
+          if (hadInboxSeed) {
+            ls.removeItem(inboxSeedKey);
+            ls.removeItem('sidebar_inbox_mode');
+            ls.removeItem('agy.sidebarInboxMode.pendingMainSync.v1');
+            diskUpdates[inboxSeedKey] = null;
+            diskUpdates.sidebar_inbox_mode = null;
+            hasDiskUpdates = true;
+          }
+        }
+
+        // Antigravity 2.39.0 graduated conversation forking (`enable-conversation-forking`,
+        // `enable-fork-at-historical-step`, `enable-fork-in-new-worktree`) to native server defaults
+        // and removed `windows-titlebar-redesign` in favor of native `enable-custom-window-controls`.
+        // Clean up any previously written overrides so native defaults govern cleanly.
+        if ('windows-titlebar-redesign' in current) {
+          delete current['windows-titlebar-redesign'];
+          changed = true;
+        }
+        if (!isFeatureEnabled('curatedFeatureFlags')) {
+          const RETIRED_FORK_FLAGS = [
+            'enable-conversation-forking',
+            'enable-fork-at-historical-step',
+            'enable-fork-in-new-worktree'
+          ];
+          for (const fk of RETIRED_FORK_FLAGS) {
             if (fk in current) {
               delete current[fk];
               changed = true;
             }
-          }
-        }
-
-        // Independently sync `windows-titlebar-redesign` in customFlagOverrides when `windowsTitlebarRedesign`
-        // is enabled so dev-mode / Mendel override surfaces stay aligned with the FeatureManager patch.
-        if (isFeatureEnabled('windowsTitlebarRedesign')) {
-          if (current['windows-titlebar-redesign'] !== true) {
-            current['windows-titlebar-redesign'] = true;
-            changed = true;
-          }
-        } else if (!isFeatureEnabled('curatedFeatureFlags')) {
-          if ('windows-titlebar-redesign' in current) {
-            delete current['windows-titlebar-redesign'];
-            changed = true;
           }
         }
 
@@ -8643,7 +8842,9 @@
         isFeatureEnabled('changelogMenuItem') ||
         isFeatureEnabled('viewMenuEnhancements') ||
         isFeatureEnabled('logoMenuNewConversation') ||
-        isFeatureEnabled('swapSearchAndNewConversation')
+        isFeatureEnabled('swapSearchAndNewConversation') ||
+        isFeatureEnabled('logoMenuDirectNav') ||
+        (isFeatureEnabled('sidebarNavCollapse') && isFeatureEnabled('sidebarToggleInLogoMenu'))
       ) {
         const triggerMenuInjection = () => {
           scheduleTimer(injectChangelogMenuItem, 25);

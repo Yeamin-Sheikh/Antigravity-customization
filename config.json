@@ -1,6 +1,6 @@
 {
   "modName": "antigravity-sidebar-toggle",
-  "version": "1.10.27",
+  "version": "1.10.36",
   "collapsedByDefault": true,
   "shortcutKey": "m",
   "storageKey": "agy.sidebarNavCollapsed.v1",
@@ -11,10 +11,12 @@
     "usageLimitPill": true,
     "voiceLiveButton": true,
     "changelogMenuItem": true,
-    "windowsTitlebarRedesign": true,
-    "swapSearchAndNewConversation": true,
+    "swapSearchAndNewConversation": false,
+    "sidebarRowNewConversation": true,
     "logoMenuNewConversation": false,
     "sidebarNavCollapse": true,
+    "logoMenuDirectNav": true,
+    "sidebarToggleInLogoMenu": false,
     "headerSettings": true,
     "viewInFileExplorer": true,
     "keepFinishedAtTop": false,
@@ -23,6 +25,13 @@
     "compactSlashCommand": false,
     "inlineAutocomplete": false,
     "contextUsageIndicator": true,
+    "sidebarInboxMode": false,
+    "imageGenDelight": true,
+    "enhancedFileViewer": true,
+    "dictationRework": true,
+    "browserChromeCookieImport": true,
+    "moveConversationToProject": true,
+    "removeInsetShellBorder": true,
     "bottomTerminalDrawer": false,
     "curatedFeatureFlags": false,
     "onyxSidebarPolish": false,
@@ -31,8 +40,7 @@
     "dayOneUpdaterCohort": false,
     "automationsLayoutFix": false,
     "exactScheduleRunNow": true,
-    "conversationForking": true,
     "performanceMode": false
   },
-  "description": "Modular Electron ASAR UI patch for Google Antigravity Desktop 2.38.0+. Currently configured with local force-enable for `windows-titlebar-redesign` (`windowsTitlebarRedesign`) so the top-left Antigravity logo dropdown stays active regardless of server-side Mendel rollbacks, top-bar Usage Limit pill, bottom composer Antigravity Live / Voice Agent button, swapped one-click top-header New Conversation button and app logo menu Search (above File, with legacy Antigravity menu fallback) plus Changelog items, View in File Explorer / Show in GitHub in thread 3-dot menus, collapsible sidebar navigation eye toggle (`sidebarNavCollapse`), top-header Settings button (`headerSettings`), live percentage number and Compact context button added to Antigravity 2.38.0's native context window indicator (`contextUsageIndicator`), custom Run Now button for exact_schedule.py sidecars (`exactScheduleRunNow`), and native conversation forking (`conversationForking`)."
+  "description": "Modular Electron ASAR UI patch for Google Antigravity Desktop 2.40.0+. Currently configured with top-bar Usage Limit pill, bottom composer Antigravity Live / Voice Agent button, hover-reveal 16 px New Conversation button inside `section-hover-reveal` between Create New Project and right-anchored Customize Sidebar (auto-appearing right after Settings in the top-left header bar whenever the left sidebar is hidden) while keeping Antigravity's native top-left Search button and `header-settings-button` side by side in the top bar, direct Automations, Plugins/Customizations, and Changelog items inside the Antigravity logo dropdown (`logoMenuDirectNav`) with unconditional hiding of the duplicate 3-item sidebar navigation block and bottom Settings footer, View in File Explorer / Show in GitHub in thread 3-dot menus, collapsible sidebar navigation (`sidebarNavCollapse`), live percentage number and Compact context button added to Antigravity's native context window indicator (`contextUsageIndicator`), custom Run Now button for exact_schedule.py sidecars (`exactScheduleRunNow`), flush edge-to-edge workspace layout stripping Antigravity's native `.agy-inset-shell` frame and border (`removeInsetShellBorder`), and direct `FeatureManager` plus main-process overrides for Antigravity opt-in flags (`imageGenDelight`, `enhancedFileViewer`, `dictationRework`, `browserChromeCookieImport`, `moveConversationToProject`; `sidebarInboxMode` disabled)."
 }

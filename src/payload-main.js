@@ -70,7 +70,8 @@
         repatcherSpawned: false,
         origCheckForUpdates: null,
         origQuitAndInstall: null,
-        reloadMainIfChanged: null
+        reloadMainIfChanged: null,
+        mendelFlagSyncPatched: false
       });
 
     /**
@@ -1008,6 +1009,32 @@
             }
           } catch {}
         });
+      }
+
+      if (!hookState.mendelFlagSyncPatched && isFeatureEnabled('browserChromeCookieImport')) {
+        hookState.mendelFlagSyncPatched = true;
+        try {
+          // Wrap startMendelFlagSync before app.whenReady() resolves so main-process Chrome
+          // cookie import IPC handlers see the opt-in feature active without Mendel rollouts.
+          const mendelFlagSyncMod = require('./mendelFlagSync');
+          if (mendelFlagSyncMod && typeof mendelFlagSyncMod.startMendelFlagSync === 'function') {
+            const origStartMendelFlagSync = mendelFlagSyncMod.startMendelFlagSync;
+            mendelFlagSyncMod.startMendelFlagSync = function patchedStartMendelFlagSync(...args) {
+              const controller = origStartMendelFlagSync.apply(this, args);
+              if (!controller || typeof controller !== 'object') {
+                return controller;
+              }
+              const origIsChromeCookieImportEnabled =
+                typeof controller.isChromeCookieImportEnabled === 'function'
+                  ? controller.isChromeCookieImportEnabled.bind(controller)
+                  : () => false;
+              return Object.assign({}, controller, {
+                isChromeCookieImportEnabled: () =>
+                  isFeatureEnabled('browserChromeCookieImport') || Boolean(origIsChromeCookieImportEnabled())
+              });
+            };
+          }
+        } catch {}
       }
 
       app.on('window-all-closed', () => {
