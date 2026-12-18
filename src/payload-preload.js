@@ -112,6 +112,7 @@
   const ATTR_SEARCH_OPTION = 'data-agy-search-option';
   const ATTR_AUTOMATIONS_OPTION = 'data-agy-automations-option';
   const ATTR_PLUGINS_OPTION = 'data-agy-plugins-option';
+  const ATTR_PLUGIN_NAV_OPTION = 'data-agy-plugin-nav-option';
   const ATTR_SIDEBAR_TOGGLE_OPTION = 'data-agy-sidebar-toggle-option';
 
   const TOGGLE_TEST_ID = 'sidebar-nav-collapse-toggle';
@@ -6982,6 +6983,7 @@
   let lastSearchOpenTs = 0;
   let lastAutomationsOpenTs = 0;
   let lastPluginsOpenTs = 0;
+  let lastPluginNavOpenTs = 0;
   let lastSidebarNavMenuToggleTs = 0;
 
   /**
@@ -7295,6 +7297,61 @@
   }
 
   /**
+   * Collects dynamic plugin sidebar navigation entries (such as `Apps` added in Antigravity 2.41.x)
+   * rendered inside `[data-testid="plugin-nav-items"]` under `[data-testid="sidebar-navigation-items"]`.
+   * Because `sidebarNavCollapse` + `logoMenuDirectNav` hides the sidebar navigation block, mirroring
+   * these entries into the logo dropdown keeps them reachable without re-expanding the sidebar.
+   */
+  function findNativePluginNavItems(doc) {
+    if (!doc) return [];
+    const container = doc.querySelector('[data-testid="plugin-nav-items"], #sidebar-plugin-nav-items');
+    if (!container) return [];
+    const entries = container.querySelectorAll('[data-entry-key]');
+    const seen = new Set();
+    const results = [];
+    for (const el of entries) {
+      const key = (el.getAttribute('data-entry-key') || '').trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      const label = (el.textContent || '').trim() || (el.getAttribute('aria-label') || '').trim() || key;
+      results.push({ key, label, element: el });
+    }
+    return results;
+  }
+
+  /**
+   * Opens a dynamic plugin sidebar entry (such as `Apps`) from the Antigravity logo dropdown
+   * or legacy menu bar by dismissing the open menu and clicking the hidden native `[data-entry-key]` link.
+   * Matches `entryKey` in JS rather than a CSS selector because plugin keys (`sidecarId:path`) contain colons.
+   */
+  function openPluginNavItemFromMenu(entryKey, event) {
+    if (event) {
+      if ((event.type === 'pointerdown' || event.type === 'mousedown') && typeof event.button === 'number' && event.button !== 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    const now = Date.now();
+    if (now - lastPluginNavOpenTs < 500) {
+      return;
+    }
+    lastPluginNavOpenTs = now;
+
+    const doc = g.document;
+    closeOpenAppMenus(doc);
+    if (!doc || !entryKey) return;
+
+    const scheduleFn = typeof g.setTimeout === 'function' ? g.setTimeout.bind(g) : setTimeout;
+    scheduleFn(() => {
+      const match = findNativePluginNavItems(doc).find((item) => item.key === entryKey);
+      if (match && match.element && typeof match.element.click === 'function') {
+        match.element.click();
+      }
+    }, 20);
+  }
+
+  /**
    * Creates a native-matched Base UI `Menu.Item` `<div role="menuitem">` for `[data-testid="app-logo-menu"]`,
    * mirroring `data-highlighted` hover/focus states and capture-phase click handling so Base UI's
    * outside-press dismissal never drops clicks.
@@ -7434,6 +7491,40 @@
             );
             fileTrigger.parentElement.insertBefore(pluginsItem, fileTrigger);
           }
+
+          // Mirror dynamic plugin sidebar entries (e.g. `Apps`) directly below `Plugins` and above `File`.
+          const pluginNavItems = findNativePluginNavItems(doc);
+          const activePluginKeys = new Set(pluginNavItems.map((item) => item.key));
+          const existingPluginMenuItems = Array.from(logoMenu.querySelectorAll(`[${ATTR_PLUGIN_NAV_OPTION}]`));
+          for (const existingEl of existingPluginMenuItems) {
+            if (!activePluginKeys.has(existingEl.getAttribute(ATTR_PLUGIN_NAV_OPTION))) {
+              existingEl.remove();
+            }
+          }
+          for (const item of pluginNavItems) {
+            const existingEl = existingPluginMenuItems.find(
+              (el) => el.getAttribute(ATTR_PLUGIN_NAV_OPTION) === item.key && el.parentElement
+            );
+            if (existingEl) {
+              const labelSpan = existingEl.firstElementChild;
+              if (labelSpan && labelSpan.textContent !== item.label) {
+                labelSpan.textContent = item.label;
+              }
+            } else {
+              const safeTestId = `app-logo-menu-plugin-nav-${item.key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+              const mirroredItem = createAppLogoMenuItem(
+                doc,
+                item.label,
+                checkUpdatesItem,
+                ATTR_PLUGIN_NAV_OPTION,
+                safeTestId,
+                (evt) => openPluginNavItemFromMenu(item.key, evt)
+              );
+              // Store the raw entry key so lookup and stale-entry cleanup never rely on CSS selector escaping.
+              mirroredItem.setAttribute(ATTR_PLUGIN_NAV_OPTION, item.key);
+              fileTrigger.parentElement.insertBefore(mirroredItem, fileTrigger);
+            }
+          }
         }
       } else if (isFeatureEnabled('sidebarNavCollapse') && isFeatureEnabled('sidebarToggleInLogoMenu')) {
         const toggleLabel = isCollapsed ? 'Show Sidebar Menu' : 'Hide Sidebar Menu';
@@ -7551,6 +7642,43 @@
               pluginsBtn.addEventListener('click', openPluginsFromMenu);
               pluginsRow.appendChild(pluginsBtn);
               dropdownMenu.insertBefore(pluginsRow, versionRow);
+            }
+            const legacyPluginNavItems = findNativePluginNavItems(doc);
+            const legacyActiveKeys = new Set(legacyPluginNavItems.map((item) => item.key));
+            const existingLegacyBtns = Array.from(dropdownMenu.querySelectorAll(`button[${ATTR_PLUGIN_NAV_OPTION}]`));
+            for (const existingBtn of existingLegacyBtns) {
+              if (!legacyActiveKeys.has(existingBtn.getAttribute(ATTR_PLUGIN_NAV_OPTION))) {
+                const row = existingBtn.parentElement;
+                if (row && row.parentElement === dropdownMenu) {
+                  row.remove();
+                } else {
+                  existingBtn.remove();
+                }
+              }
+            }
+            for (const item of legacyPluginNavItems) {
+              const existingBtn = existingLegacyBtns.find(
+                (btn) => btn.getAttribute(ATTR_PLUGIN_NAV_OPTION) === item.key && btn.parentElement
+              );
+              if (existingBtn) {
+                const labelSpan = existingBtn.firstElementChild;
+                if (labelSpan && labelSpan.textContent !== item.label) {
+                  labelSpan.textContent = item.label;
+                }
+              } else {
+                const pluginRow = doc.createElement('div');
+                const pluginBtn = doc.createElement('button');
+                pluginBtn.type = 'button';
+                pluginBtn.setAttribute('data-testid', 'title-menu-bar-option');
+                pluginBtn.setAttribute(ATTR_PLUGIN_NAV_OPTION, item.key);
+                pluginBtn.className = optionClasses;
+                const labelSpan = doc.createElement('span');
+                labelSpan.textContent = item.label;
+                pluginBtn.appendChild(labelSpan);
+                pluginBtn.addEventListener('click', (evt) => openPluginNavItemFromMenu(item.key, evt));
+                pluginRow.appendChild(pluginBtn);
+                dropdownMenu.insertBefore(pluginRow, versionRow);
+              }
             }
           } else if (
             isFeatureEnabled('sidebarNavCollapse') &&
