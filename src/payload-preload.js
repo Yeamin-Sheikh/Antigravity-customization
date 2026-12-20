@@ -55,7 +55,8 @@
     voiceLiveButton: true,
     changelogMenuItem: true,
     swapSearchAndNewConversation: false,
-    sidebarRowNewConversation: true,
+    sidebarRowNewConversation: false,
+    headerNewConversation: true,
     logoMenuNewConversation: false,
     sidebarNavCollapse: true,
     logoMenuDirectNav: true,
@@ -93,6 +94,8 @@
   const isFeatureEnabled = (name) => Boolean(FEATURES[name]);
   const hasSidebarRowNewConvo = () =>
     isFeatureEnabled('sidebarRowNewConversation') || isFeatureEnabled('swapSearchAndNewConversation');
+  const hasHeaderNewConvo = () =>
+    isFeatureEnabled('headerNewConversation') || hasSidebarRowNewConvo();
 
   const STORAGE_KEY = runtimeCfg.storageKey || 'agy.sidebarNavCollapsed.v1';
   const SHORTCUT_KEY = String(runtimeCfg.shortcutKey || 'm').toLowerCase();
@@ -1326,13 +1329,10 @@
       const seq = ++quotaFetchSeq;
       lastQuotaFetchTs = now;
       quotaFetchInFlightIsForced = forced;
-      // Antigravity 2.33.0's `cloudCodeService.retrieveUserQuotaSummary(forceRefresh)` takes a single
-      // boolean argument (`length === 1`). Passing `(undefined, forced)` dropped `forceRefresh` to
-      // `false`; keep 2-arg compatibility only if a legacy wrapper explicitly expects 2 parameters.
-      const invokeQuota = () =>
-        ccs.retrieveUserQuotaSummary.length >= 2
-          ? ccs.retrieveUserQuotaSummary(undefined, forced)
-          : ccs.retrieveUserQuotaSummary(forced);
+      // Antigravity 2.33.0+ through 2.42.0 always takes `forceRefresh` as argument 0, including
+      // 2.42.0's 2-parameter `(forceRefresh, scope)` wrapper `rAa`. Passing `(undefined, forced)`
+      // whenever `.length >= 2` would drop `forceRefresh` to `false` and pass `true` as `scope`.
+      const invokeQuota = () => ccs.retrieveUserQuotaSummary(forced);
       const requestPromise = Promise.resolve()
         .then(invokeQuota)
         .then((res) => {
@@ -1391,6 +1391,8 @@
       if (/\b(carbon|m427|m437|m438|m670)\b/.test(s)) return 'carbon';
       if (/\b(hydrogen)\b/.test(s)) return 'hydrogen';
       if (/\b(neon)\b/.test(s)) return 'neon';
+      if (/\b(helium)\b/.test(s)) return 'helium';
+      if (/\b(lithium)\b/.test(s)) return 'lithium';
       if (/\b(argon|m417|m418|m419)\b/.test(s)) return 'argon';
       if (/\b(orchestrator)\b/.test(s)) return 'orchestrator';
       if (s.indexOf('flash') !== -1) return 'flash';
@@ -1550,6 +1552,8 @@
                     selectedGeminiTier === 'argon' ||
                     selectedGeminiTier === 'hydrogen' ||
                     selectedGeminiTier === 'neon' ||
+                    selectedGeminiTier === 'helium' ||
+                    selectedGeminiTier === 'lithium' ||
                     selectedGeminiTier === 'orchestrator')) ||
                 bucketTier === null);
 
@@ -5776,35 +5780,36 @@
           });
         });
       }
+      const QUOTA_LIVE_POLL_INTERVAL_MS = 60000;
+      const QUOTA_POLL_TICK_MS = 15000;
+      const maybeRefreshLiveQuota = () => {
+        if (document.visibilityState === 'hidden') return;
+        const now = Date.now();
+        const forceExpired =
+          hasExpiredQuotaBucket() && now - lastExpiredQuotaRefreshTs > 15000;
+        if (forceExpired) {
+          lastExpiredQuotaRefreshTs = now;
+          fetchQuotaGroups(true);
+        } else if (now - lastQuotaFetchTs >= QUOTA_LIVE_POLL_INTERVAL_MS) {
+          // Pass `forceRefresh = true` so `language_server.exe` bypasses its 5-minute
+          // `retrieveUserQuotaSummaryCache` and returns live quota every 60s while visible.
+          fetchQuotaGroups(true);
+        }
+        updateUsageLimitPillUI();
+      };
       if (hasFeature('usageLimitPill')) {
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') {
-            const forceExpired =
-              hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
-            if (forceExpired) {
-              lastExpiredQuotaRefreshTs = Date.now();
-              fetchQuotaGroups(true);
-            } else if (Date.now() - lastQuotaFetchTs > 55000) {
-              fetchQuotaGroups(false);
-            }
-            updateUsageLimitPillUI();
+            maybeRefreshLiveQuota();
           }
         });
       }
       runMainWorldPass();
       if (hasFeature('usageLimitPill')) {
         setTimeout(() => fetchQuotaGroups(false), 1200);
-        setInterval(() => {
-          if (document.visibilityState !== 'hidden') {
-            const forceExpired =
-              hasExpiredQuotaBucket() && Date.now() - lastExpiredQuotaRefreshTs > 15000;
-            if (forceExpired) {
-              lastExpiredQuotaRefreshTs = Date.now();
-            }
-            fetchQuotaGroups(forceExpired);
-            updateUsageLimitPillUI();
-          }
-        }, 60000);
+        // Check every 15s so countdown minutes tick promptly and live quota refreshes cleanly
+        // 60s after the last manual or scheduled fetch without double-hitting right after hover/click.
+        setInterval(maybeRefreshLiveQuota, QUOTA_POLL_TICK_MS);
       }
     }
   }
@@ -5998,17 +6003,18 @@
       `);
     }
 
-    if (hasSidebarRowNewConvo()) {
+    if (hasSidebarRowNewConvo() && !isFeatureEnabled('headerNewConversation')) {
       cssParts.push(`
-      /* Keep the top-left header bar lean whenever the left sidebar is open (aria-expanded="true"),
-         even while scrolling past the virtualized top section header, since the sidebar row hosts
-         its own compact New Conversation button right after Create New Project and Customize Sidebar.
-         The instant the user hides the sidebar (aria-expanded="false"), the top-bar New Conversation
-         button appears automatically. */
+      /* Keep the top-left header bar lean when New Conversation lives in the sidebar section row,
+         revealing the top-bar New Conversation button automatically when the sidebar is hidden. */
       div:has(> button[data-testid="sidebar-toggle"][aria-expanded="true"]) > button[data-testid="${HEADER_NEW_CONVO_TEST_ID}"] {
         display: none !important;
       }
+      `);
+    }
 
+    if (hasHeaderNewConvo()) {
+      cssParts.push(`
       button[data-testid="${HEADER_NEW_CONVO_TEST_ID}"],
       button[data-testid="${SIDEBAR_ROW_NEW_CONVO_TEST_ID}"] {
         -webkit-app-region: no-drag !important;
@@ -6905,7 +6911,7 @@
    * header button container (`div.flex.items-center`) based on active feature toggles.
    */
   function ensureButtonsInContainer(container, referenceButton) {
-    const wantNewConvo = hasSidebarRowNewConvo();
+    const wantNewConvo = hasHeaderNewConvo();
     // When `logoMenuDirectNav` is enabled, Automations and Plugins live in the Antigravity logo
     // dropdown and the redundant eye toggle stays out of the top bar, while `Settings` remains
     // directly beside the default top-left Search button (`Logo, Sidebar Toggle, Back, Forward, Search, Settings`).
@@ -6954,7 +6960,7 @@
     }
 
     // Keep enabled custom buttons at the far right of the button cluster in deterministic order:
-    // [Sidebar Toggle] -> [Settings (gear) beside Search] -> [New Conversation (when sidebar hidden)]
+    // [Sidebar Toggle] -> [Settings (gear) beside Search] -> [New Conversation]
     const orderedButtons = [];
     if (toggleBtn) orderedButtons.push(toggleBtn);
     if (settingsBtn) orderedButtons.push(settingsBtn);
@@ -7506,9 +7512,11 @@
               (el) => el.getAttribute(ATTR_PLUGIN_NAV_OPTION) === item.key && el.parentElement
             );
             if (existingEl) {
-              const labelSpan = existingEl.firstElementChild;
-              if (labelSpan && labelSpan.textContent !== item.label) {
-                labelSpan.textContent = item.label;
+              // `createAppLogoMenuItem` without `shortcutHint` writes plain `textContent` directly
+              // on the menuitem with no child `<span>`, so fall back to `existingEl` itself.
+              const labelTarget = existingEl.firstElementChild || existingEl;
+              if (labelTarget.textContent !== item.label) {
+                labelTarget.textContent = item.label;
               }
             } else {
               const safeTestId = `app-logo-menu-plugin-nav-${item.key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
@@ -8454,7 +8462,7 @@
     if (
       !isFeatureEnabled('sidebarNavCollapse') &&
       !isFeatureEnabled('headerSettings') &&
-      !hasSidebarRowNewConvo()
+      !hasHeaderNewConvo()
     ) {
       return;
     }
