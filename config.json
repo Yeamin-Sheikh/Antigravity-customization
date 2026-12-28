@@ -1,6 +1,6 @@
 {
   "modName": "antigravity-sidebar-toggle",
-  "version": "1.10.38",
+  "version": "2.43.1-p1",
   "collapsedByDefault": true,
   "shortcutKey": "m",
   "storageKey": "agy.sidebarNavCollapsed.v1",
@@ -9,6 +9,10 @@
   "marker": "/* === AGY_SIDEBAR_NAV_TOGGLE_MOD === */",
   "features": {
     "usageLimitPill": true,
+    "activeThreadsIndicator": true,
+    "micLiveGuard": true,
+    "recentThreadsInPopover": true,
+    "accurateThreadModelSync": true,
     "voiceLiveButton": true,
     "changelogMenuItem": true,
     "swapSearchAndNewConversation": false,
@@ -43,5 +47,5 @@
     "exactScheduleRunNow": true,
     "performanceMode": false
   },
-  "description": "Modular Electron ASAR UI patch for Google Antigravity Desktop 2.40.0+ (verified through 2.42.0). Currently configured with top-bar Usage Limit pill (with live 60-second background refresh bypassing the language server's 5-minute quota cache while visible), bottom composer Antigravity Live / Voice Agent button, permanent top-left header New Conversation button (`headerNewConversation`) mounted immediately to the right of `header-settings-button` (`[A v] [Sidebar] [<-] [->] [Search] [Settings] [New Conversation]`) while keeping Antigravity's native top-left Search button in place and keeping the sidebar section header clean, direct Automations, Plugins/Customizations, dynamic plugin sidebar entries such as Apps, and Changelog items inside the Antigravity logo dropdown (`logoMenuDirectNav`) with unconditional hiding of the duplicate sidebar navigation block and bottom Settings footer, View in File Explorer / Show in GitHub in thread 3-dot menus, collapsible sidebar navigation (`sidebarNavCollapse`), live percentage number and Compact context button added to Antigravity's native context window indicator (`contextUsageIndicator`), custom Run Now button for exact_schedule.py sidecars (`exactScheduleRunNow`), flush edge-to-edge workspace layout stripping Antigravity's native `.agy-inset-shell` frame and border (`removeInsetShellBorder`), and direct `FeatureManager` plus main-process overrides for Antigravity opt-in flags (`imageGenDelight`, `enhancedFileViewer`, `dictationRework`, `browserChromeCookieImport`, `moveConversationToProject`; `sidebarInboxMode` disabled)."
+  "description": "Modular Electron ASAR UI patch for Google Antigravity Desktop 2.40.0+ (verified through 2.43.1). Currently configured with top-bar Mic Live guard (`micLiveGuard`, conditional pulsing red Voice Mode indicator with 1-click mute/stop and `Alt+M`), top-bar Active Threads indicator (`activeThreadsIndicator`, showing live running and needs-input thread count with clickable switcher popover and per-thread device labels for `This computer`, remote peer computers, and `Cloud` beside the Usage Limit pill), revertible `Recent & Unread` section in the Active Threads popover with `Alt+Q` previous-thread shortcut (`recentThreadsInPopover`), accurate remote/local thread model sync (`accurateThreadModelSync`, fixing Orchestrator planner/executor model mismatches on remote threads and showing a verified/mismatch/syncing badge beside the model selector plus actual model names in the Active Threads popover), top-bar Usage Limit pill (with live 60-second background refresh bypassing the language server's 5-minute quota cache while visible), bottom composer Antigravity Live / Voice Agent button, permanent top-left header New Conversation button (`headerNewConversation`) mounted immediately to the right of `header-settings-button` (`[A v] [Sidebar] [<-] [->] [Search] [Settings] [New Conversation]`) while keeping Antigravity's native top-left Search button in place and keeping the sidebar section header clean, direct Automations, Plugins/Customizations, dynamic plugin sidebar entries such as Apps, and Changelog items inside the Antigravity logo dropdown (`logoMenuDirectNav`) with unconditional hiding of the duplicate sidebar navigation block and bottom Settings footer, View in File Explorer / Show in GitHub in thread 3-dot menus, collapsible sidebar navigation (`sidebarNavCollapse`), live percentage number and Compact context button added to Antigravity's native context window indicator (`contextUsageIndicator`), custom Run Now button for exact_schedule.py sidecars (`exactScheduleRunNow`), flush edge-to-edge workspace layout stripping Antigravity's native `.agy-inset-shell` frame and border (`removeInsetShellBorder`), and direct `FeatureManager` plus main-process overrides for Antigravity opt-in flags (`imageGenDelight`, `enhancedFileViewer`, `dictationRework`, `browserChromeCookieImport`, `moveConversationToProject`; `sidebarInboxMode` disabled)."
 }

@@ -25,7 +25,12 @@
  * 5. Mounts an always-visible `Usage Limit` pill (`[data-testid="header-usage-limit-pill"]`)
  *    directly to the left of the top-right 3-dot button and `Open IDE` toolbar, displaying live
  *    remaining quota percentage, reset countdown, a detailed click/hover breakdown popover, and
- *    instant middle-click / `Alt+Click` force-refresh with a ring spin indicator.
+ *    instant middle-click / `Alt+Click` force-refresh with a ring spin indicator, plus an adjacent
+ *    `Active Threads` indicator (`[data-testid="header-active-threads-pill"]`) showing live running
+ *    and needs-input conversation count with a clickable thread switcher popover (and an optional,
+ *    independently revertible `Recent & Unread` section + `Alt+Q` jump under `recentThreadsInPopover`),
+ *    and a conditional `Mic Live` guard pill (`[data-testid="header-mic-live-pill"]`) visible only
+ *    while Voice Mode is active with 1-click mute/stop and `Alt+M`.
  * 6. Mounts a one-click Voice Agent switch button (`[data-testid="agy-voice-switch-here-button"]`)
  *    in the active conversation's composer bar (and lifts `[data-testid="voice-dock"]` above the
  *    composer card) whenever a Voice Agent session is active in another conversation thread,
@@ -52,6 +57,10 @@
   const runtimeCfg = g.__AGY_SIDEBAR_MOD_CONFIG__ || {};
   const DEFAULT_FEATURES = {
     usageLimitPill: true,
+    activeThreadsIndicator: true,
+    micLiveGuard: true,
+    recentThreadsInPopover: true,
+    accurateThreadModelSync: true,
     voiceLiveButton: true,
     changelogMenuItem: true,
     swapSearchAndNewConversation: false,
@@ -467,8 +476,13 @@
     const RESOLVE_THREAD_FOLDER_MAIN_EVENT = 'agy-resolve-thread-folder-request';
     const USAGE_PILL_TEST_ID = 'header-usage-limit-pill';
     const USAGE_POPOVER_ID = 'agy-usage-limit-popover';
+    const ACTIVE_THREADS_PILL_TEST_ID = 'header-active-threads-pill';
+    const ACTIVE_THREADS_POPOVER_ID = 'agy-active-threads-popover';
+    const MIC_LIVE_PILL_TEST_ID = 'header-mic-live-pill';
+    const MIC_LIVE_POPOVER_ID = 'agy-mic-live-popover';
     const VOICE_SWITCH_BTN_TEST_ID = 'agy-voice-switch-here-button';
     const VOICE_DOCK_SWITCH_TEST_ID = 'agy-voice-dock-switch-here';
+    const ACTUAL_MODEL_BADGE_TEST_ID = 'agy-actual-model-badge';
     const HIDDEN_SEND_ATTR = 'data-agy-hidden-for-voice-switch';
     const FOLDER_OPEN_ICON_PATH =
       'M170-180q-29.15,0-49.58-20.42T100-250V-707.69q0-29.15 21.58-50.73T172.31-780H391.92l80,80H787.69q26.85,0 46.31,17.35T856.54-640H447.38l-80-80H172.31q-5.39,0-8.85,3.46T160-707.69v455.38q0,4.23 2.12,6.92t5.58,4.62L261-552.31H927.31L830.46-229.69q-6.85,22.54-25.65,36.11T763.08-180H170Zm60.54-60H770.77l75.46-252.31H306L230.54-240Zm0,0L306-492.31L230.54-240ZM160-640v-67.69q0-5.39 0-8.85t0-3.46v80Z';
@@ -476,6 +490,8 @@
       'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z';
 
     const threadBrainFolderCache = new Map();
+    const observedThreadModelByConvo = new Map();
+    const lastSyncedModelTurnByConvo = new Map();
 
     let cachedReduxStore = null;
     let cachedServices = null;
@@ -485,9 +501,13 @@
     let cachedOptimisticTrajectory = null;
     let cachedFeatureManager = null;
     let cachedFeatureProviderFiber = null;
+    let cachedRouter = null;
     const patchedFeatureManagers = new WeakSet();
     const bumpedFeatureProviderFibers = new WeakSet();
     let reduxStoreSubscribed = false;
+    let pendingReduxSyncScheduled = false;
+    let subscribedLocationsProvider = null;
+    let pendingLocationsSyncScheduled = false;
     let isSyncingConversationOrder = false;
     let lastProcessedSummariesRef = null;
     const activeConversationIds = new Set();
@@ -498,6 +518,7 @@
     let quotaFetchSeq = 0;
     let quotaAppliedSeq = 0;
     let lastQuotaFetchTs = 0;
+    let lastEmptyQuotaFetchTs = 0;
     let lastExpiredQuotaRefreshTs = 0;
     let lastHoverRefreshTs = 0;
     let lastUsageUiSyncTs = 0;
@@ -505,6 +526,15 @@
     let popoverPinnedOpen = false;
     let popoverHoverTimer = null;
     let popoverRefreshStatusTimer = null;
+    let activeThreadsPopoverPinnedOpen = false;
+    let activeThreadsPopoverHoverTimer = null;
+    let lastActiveThreadsSignature = '';
+    let lastActiveThreadsPopoverSignature = '';
+    let micLivePopoverPinnedOpen = false;
+    let micLivePopoverHoverTimer = null;
+    let lastMicLiveSignature = '';
+    let lastVisitedCascadeId = null;
+    let previousCascadeId = null;
 
     function getReactFiber(el) {
       if (!el || typeof el !== 'object') return null;
@@ -527,6 +557,11 @@
       let cascadeId = null;
       let modelContext = null;
       let menuContext = null;
+      // Track the outermost (root) `Md.Provider` services object instead of mutating
+      // `cachedServices` at each nested provider. Antigravity 2.43.1 mounts a scoped
+      // `Md.Provider` inside remote conversation panes, so mutating mid-walk bounced
+      // `cachedServices` and cleared `quotaGroupsCache` on every render.
+      let outermostServices = null;
 
       while (fiber) {
         const props = fiber.memoizedProps;
@@ -550,11 +585,8 @@
               : props.value && props.value.core && props.value.core.cloudCodeService
                 ? props.value
                 : null;
-          if (candidateServices && candidateServices !== cachedServices) {
-            if (cachedServices) {
-              quotaGroupsCache = null;
-            }
-            cachedServices = candidateServices;
+          if (candidateServices) {
+            outermostServices = candidateServices;
           }
           const candidateSettingsProvider =
             props.settingsProvider &&
@@ -569,6 +601,25 @@
                 : null;
           if (candidateSettingsProvider && candidateSettingsProvider !== cachedSettingsProvider) {
             cachedSettingsProvider = candidateSettingsProvider;
+          }
+          // Capture TanStack Router instance so the Active Threads popover can navigate natively
+          // to `/c/$cascadeId` even when the left sidebar is collapsed or scrolled.
+          const candidateRouter =
+            props.value &&
+            typeof props.value === 'object' &&
+            typeof props.value.navigate === 'function' &&
+            typeof props.value.buildLocation === 'function' &&
+            props.value.history
+              ? props.value
+              : props.router &&
+                  typeof props.router === 'object' &&
+                  typeof props.router.navigate === 'function' &&
+                  typeof props.router.buildLocation === 'function' &&
+                  props.router.history
+                ? props.router
+                : null;
+          if (candidateRouter && candidateRouter !== cachedRouter) {
+            cachedRouter = candidateRouter;
           }
           if (!modelContext && props.value && typeof props.value === 'object' && ('selectedModel' in props.value || 'modelOptions' in props.value)) {
             modelContext = props.value;
@@ -621,6 +672,15 @@
         fiber = fiber.return;
       }
 
+      if (outermostServices && outermostServices !== cachedServices) {
+        const prevCcs = cachedServices && cachedServices.core && cachedServices.core.cloudCodeService;
+        const nextCcs = outermostServices.core && outermostServices.core.cloudCodeService;
+        if (prevCcs && nextCcs && prevCcs !== nextCcs) {
+          quotaGroupsCache = null;
+        }
+        cachedServices = outermostServices;
+      }
+
       try {
         const storageSvc = cachedServices && cachedServices.core && cachedServices.core.storageService;
         if (
@@ -666,11 +726,13 @@
      * Ensures `cachedReduxStore` and `cachedServices` are populated by inspecting mounted elements.
      */
     function ensureCoreContexts() {
+      const needsTraj = hasFeature('contextUsageIndicator') || hasFeature('accurateThreadModelSync');
       if (
         cachedReduxStore &&
         cachedServices &&
         cachedSettingsProvider &&
-        (!hasFeature('contextUsageIndicator') || cachedTrajectoriesContext)
+        (!needsTraj || cachedTrajectoriesContext) &&
+        (!hasFeature('activeThreadsIndicator') || cachedRouter)
       ) {
         return;
       }
@@ -691,7 +753,8 @@
             cachedReduxStore &&
             cachedServices &&
             cachedSettingsProvider &&
-            (!hasFeature('contextUsageIndicator') || cachedTrajectoriesContext)
+            (!needsTraj || cachedTrajectoriesContext) &&
+            (!hasFeature('activeThreadsIndicator') || cachedRouter)
           ) {
             return;
           }
@@ -1341,8 +1404,15 @@
           );
           if (seq >= quotaAppliedSeq) {
             quotaAppliedSeq = seq;
-            quotaGroupsCache = groups;
-            lastQuotaFetchTs = Date.now();
+            if (groups.length > 0) {
+              quotaGroupsCache = groups;
+              lastQuotaFetchTs = Date.now();
+              lastEmptyQuotaFetchTs = 0;
+            } else {
+              // Avoid caching a transient empty `[]` array over valid quota data (or locking out
+              // retries while cold-booting). `lastEmptyQuotaFetchTs` throttles retries to 15s.
+              lastEmptyQuotaFetchTs = Date.now();
+            }
           }
           if (quotaFetchInFlight === requestPromise) {
             quotaFetchInFlight = null;
@@ -1352,6 +1422,7 @@
           return quotaGroupsCache || groups;
         })
         .catch(() => {
+          lastEmptyQuotaFetchTs = Date.now();
           if (quotaFetchInFlight === requestPromise) {
             quotaFetchInFlight = null;
             quotaFetchInFlightIsForced = false;
@@ -1867,12 +1938,58 @@
       }
     }
 
+    function hideUsageLimitPopover() {
+      if (popoverHoverTimer) {
+        clearTimeout(popoverHoverTimer);
+        popoverHoverTimer = null;
+      }
+      popoverPinnedOpen = false;
+      const popover = document.getElementById(USAGE_POPOVER_ID);
+      if (popover) {
+        popover.setAttribute('data-visible', 'false');
+      }
+    }
+
+    function hideActiveThreadsPopover() {
+      if (activeThreadsPopoverHoverTimer) {
+        clearTimeout(activeThreadsPopoverHoverTimer);
+        activeThreadsPopoverHoverTimer = null;
+      }
+      activeThreadsPopoverPinnedOpen = false;
+      const popover = document.getElementById(ACTIVE_THREADS_POPOVER_ID);
+      if (popover) {
+        popover.setAttribute('data-visible', 'false');
+      }
+      const pills = document.querySelectorAll('button[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]');
+      for (let i = 0; i < pills.length; i++) {
+        pills[i].setAttribute('aria-expanded', 'false');
+      }
+    }
+
+    function hideMicLivePopover() {
+      if (micLivePopoverHoverTimer) {
+        clearTimeout(micLivePopoverHoverTimer);
+        micLivePopoverHoverTimer = null;
+      }
+      micLivePopoverPinnedOpen = false;
+      const popover = document.getElementById(MIC_LIVE_POPOVER_ID);
+      if (popover) {
+        popover.setAttribute('data-visible', 'false');
+      }
+      const pills = document.querySelectorAll('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]');
+      for (let i = 0; i < pills.length; i++) {
+        pills[i].setAttribute('aria-expanded', 'false');
+      }
+    }
+
     /**
      * Renders or updates the floating Usage Limit breakdown popover.
      * Keeps the header and `Refresh` button persistent across re-renders so background or
      * hover quota updates never tear out the button mid-click.
      */
     function renderUsagePopover(anchorBtn) {
+      hideActiveThreadsPopover();
+      hideMicLivePopover();
       let popover = document.getElementById(USAGE_POPOVER_ID);
       if (!popover) {
         popover = document.createElement('div');
@@ -1981,9 +2098,11 @@
         html +=
           '<div class="agy-up-empty">' +
           escapeHtml(
-            summary.selectedModelLabel
-              ? summary.selectedModelLabel + ' (100% quota available)'
-              : '100% quota available'
+            quotaGroupsCache === null
+              ? 'Loading usage limits...'
+              : summary.selectedModelLabel
+                ? summary.selectedModelLabel + ' (100% quota available)'
+                : '100% quota available'
           ) +
           '</div>';
       }
@@ -2046,11 +2165,13 @@
       const summary = collectUsageSummary();
       const hasPrimary = typeof summary.primaryFraction === 'number';
       const hasWeekly = typeof summary.weeklyFraction === 'number';
+      const hasAnyQuota = hasPrimary || hasWeekly;
 
       // When both 5h and Weekly buckets exist, display `5h | Weekly` side-by-side.
-      // When only a Weekly bucket exists (e.g. cold boot before quotaGroupsCache loads), display it alone
-      // rather than fabricating a 100% primary slot or duplicating the weekly bucket.
-      const leftFrac = hasPrimary ? summary.primaryFraction : hasWeekly ? summary.weeklyFraction : 1;
+      // When only a Weekly bucket exists, display it alone rather than duplicating it.
+      // When neither bucket has loaded yet, render a neutral `Usage` state instead of
+      // fabricating `100% left`.
+      const leftFrac = hasPrimary ? summary.primaryFraction : hasWeekly ? summary.weeklyFraction : null;
       const leftResetDate = hasPrimary
         ? summary.primaryResetDate
         : hasWeekly
@@ -2058,13 +2179,15 @@
           : null;
       const showWeeklySlot = hasPrimary && hasWeekly;
 
-      const pct = formatQuotaPct(leftFrac);
-      const resetShort = formatResetCountdown(leftResetDate, false);
-      const primaryText = resetShort
-        ? pct + '% \u00b7 ' + resetShort
-        : !hasPrimary && hasWeekly
-          ? pct + '% \u00b7 Wk'
-          : pct + '% left';
+      const pct = hasAnyQuota ? formatQuotaPct(leftFrac) : '';
+      const resetShort = hasAnyQuota ? formatResetCountdown(leftResetDate, false) : '';
+      const primaryText = !hasAnyQuota
+        ? 'Usage'
+        : resetShort
+          ? pct + '% \u00b7 ' + resetShort
+          : !hasPrimary && hasWeekly
+            ? pct + '% \u00b7 Wk'
+            : pct + '% left';
 
       const weeklyFrac = showWeeklySlot ? summary.weeklyFraction : 1;
       const weeklyPct = formatQuotaPct(weeklyFrac);
@@ -2101,10 +2224,12 @@
           : '';
         pill.setAttribute(
           'aria-label',
-          'Usage limit: ' +
-            primaryText +
-            (weeklyText ? ' | Weekly: ' + weeklyText : '') +
-            (summary.selectedModelLabel ? ' (' + summary.selectedModelLabel + ')' : '')
+          hasAnyQuota
+            ? 'Usage limit: ' +
+                primaryText +
+                (weeklyText ? ' | Weekly: ' + weeklyText : '') +
+                (summary.selectedModelLabel ? ' (' + summary.selectedModelLabel + ')' : '')
+            : 'Usage limit: loading'
         );
 
         let inner = providerTag
@@ -2239,15 +2364,13 @@
     }
 
     /**
-     * Mounts a single always-on Usage Limit pill:
-     * - When the 35px top menu bar (`[data-testid="title-menu-bar"]`) is visible
-     *   (`data-agy-nav-collapsed !== "true"`), mounts the pill at the right end of
-     *   `[data-testid="title-menu-bar"]` immediately to the left of Windows' `- [] X` caption controls.
-     * - When the 35px top menu bar is collapsed (`data-agy-nav-collapsed === "true"`), mounts the
-     *   single pill inside the top-rightmost `[data-testid="pane-titlebar-toolbar"] > div.flex.items-center`
-     *   (never duplicating across multiple split panes), or falls back to the top-right floating cluster.
+     * Resolves the single active top-bar host container for custom header pills (`activeThreadsIndicator`
+     * and `usageLimitPill`) so both pills share identical target selection and never fight over placement:
+     * - `menubar`: legacy non-collapsed 35px `[data-testid="title-menu-bar"]`
+     * - `toolbar`: top-rightmost `[data-testid="pane-titlebar-toolbar"] > div.flex.items-center`
+     * - `cluster`: fallback `.agy-shell > div.flex-1 > div.absolute.right-0.z-50 > div`
      */
-    function mountUsageLimitPill() {
+    function resolveTopBarPillHost() {
       const hasLogoMenu =
         document.documentElement.getAttribute('data-agy-logo-menu') === 'true' ||
         Boolean(document.querySelector('[data-testid="app-logo-menu-trigger"]'));
@@ -2255,74 +2378,19 @@
         hasFeature('sidebarNavCollapse') &&
         document.documentElement.getAttribute('data-agy-nav-collapsed') === 'true';
 
-      // Under windows-titlebar-redesign (hasLogoMenu), the legacy 30px/35px title-menu-bar is gone,
-      // so the pill always lives in pane-titlebar-toolbar regardless of sidebar collapse state.
-      if (isTopBarCollapsed || hasLogoMenu) {
-        const fastToolbars = document.querySelectorAll('[data-testid="pane-titlebar-toolbar"] > div.flex.items-center');
-        if (fastToolbars.length === 1) {
-          const singleContainer = fastToolbars[0];
-          const existingPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
-          if (
-            existingPills.length === 1 &&
-            existingPills[0].parentElement === singleContainer &&
-            singleContainer.firstElementChild === existingPills[0]
-          ) {
-            if (!quotaGroupsCache && !quotaFetchInFlight) {
-              fetchQuotaGroups(false);
-            }
-            if (shouldRefreshUsagePillUI(existingPills[0], false)) {
-              updateUsageLimitPillUI();
-            }
-            return;
-          }
-        }
-      }
-
       const candidateMenuBar =
         !isTopBarCollapsed && !hasLogoMenu ? document.querySelector('[data-testid="title-menu-bar"]') : null;
       const menuBar =
         candidateMenuBar && getComputedStyle(candidateMenuBar).display !== 'none' ? candidateMenuBar : null;
-
       if (menuBar) {
-        let didMountOrMove = false;
-        let pill =
-          menuBar.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
-          document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
-        if (!pill) {
-          pill = createUsageLimitPill();
-          didMountOrMove = true;
-        }
-        const hasLegacyReserve = Boolean(document.querySelector('[data-testid="legacy-window-controls-reserve"]'));
-        const targetMarginRight = hasLegacyReserve
-          ? '6px'
-          : 'max(138px, calc(100vw - env(titlebar-area-width, 100vw)))';
-        if (pill.style.marginLeft !== 'auto') {
-          pill.style.marginLeft = 'auto';
-        }
-        if (pill.style.marginRight !== targetMarginRight) {
-          pill.style.marginRight = targetMarginRight;
-        }
-        if (pill.parentElement !== menuBar || menuBar.lastElementChild !== pill) {
-          menuBar.appendChild(pill);
-          didMountOrMove = true;
-        }
-        const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
-        for (let i = 0; i < allPills.length; i++) {
-          if (allPills[i] !== pill) {
-            allPills[i].remove();
-          }
-        }
-        if (!quotaGroupsCache && !quotaFetchInFlight) {
-          fetchQuotaGroups(false);
-        }
-        if (shouldRefreshUsagePillUI(pill, didMountOrMove)) {
-          updateUsageLimitPillUI();
-        }
-        return;
+        return { mode: 'menubar', container: menuBar };
       }
 
       const toolbars = document.querySelectorAll('[data-testid="pane-titlebar-toolbar"] > div.flex.items-center');
       if (toolbars.length > 0) {
+        if (toolbars.length === 1) {
+          return { mode: 'toolbar', container: toolbars[0] };
+        }
         let candidates = [];
         for (let i = 0; i < toolbars.length; i++) {
           const container = toolbars[i];
@@ -2362,77 +2430,1599 @@
             targetContainer = candidates[candidates.length - 1];
           }
         }
+        return { mode: 'toolbar', container: targetContainer };
+      }
 
-        let didMountOrMove = false;
-        let pill =
-          targetContainer.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
-          document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
-        if (!pill) {
-          pill = createUsageLimitPill();
+      const rightCluster = document.querySelector('.agy-shell > div.flex-1 > div.absolute.right-0.z-50 > div');
+      if (rightCluster) {
+        return { mode: 'cluster', container: rightCluster };
+      }
+      return null;
+    }
+
+    /**
+     * Keeps left-to-right margin alignment deterministic for any subset of
+     * `[micLivePill, activeThreadsPill, usageLimitPill]` mounted in the legacy 35px
+     * `[data-testid="title-menu-bar"]`.
+     */
+    function syncMenuBarPillMargins(menuBar) {
+      if (!menuBar) return;
+      const hasLegacyReserve = Boolean(document.querySelector('[data-testid="legacy-window-controls-reserve"]'));
+      const targetMarginRight = hasLegacyReserve
+        ? '6px'
+        : 'max(138px, calc(100vw - env(titlebar-area-width, 100vw)))';
+      const ordered = [
+        menuBar.querySelector('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]'),
+        menuBar.querySelector('button[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]'),
+        menuBar.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]')
+      ].filter(Boolean);
+      for (let i = 0; i < ordered.length; i++) {
+        const el = ordered[i];
+        const wantLeft = i === 0 ? 'auto' : '0px';
+        const wantRight = i === ordered.length - 1 ? targetMarginRight : '6px';
+        if (el.style.marginLeft !== wantLeft) el.style.marginLeft = wantLeft;
+        if (el.style.marginRight !== wantRight) el.style.marginRight = wantRight;
+      }
+    }
+
+    /**
+     * Mounts a single always-on Usage Limit pill:
+     * - When the 35px top menu bar (`[data-testid="title-menu-bar"]`) is visible
+     *   (`data-agy-nav-collapsed !== "true"`), mounts the pill at the right end of
+     *   `[data-testid="title-menu-bar"]` immediately to the left of Windows' `- [] X` caption controls.
+     * - Otherwise mounts the single pill inside the top-rightmost
+     *   `[data-testid="pane-titlebar-toolbar"] > div.flex.items-center` right after the Active Threads
+     *   pill (when enabled), or falls back to the top-right floating cluster.
+     */
+    function mountUsageLimitPill() {
+      const host = resolveTopBarPillHost();
+      if (!host || !host.container) return;
+
+      const { mode, container } = host;
+      let didMountOrMove = false;
+      let pill =
+        container.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
+        document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+      if (!pill) {
+        pill = createUsageLimitPill();
+        didMountOrMove = true;
+      }
+
+      if (mode === 'menubar') {
+        if (pill.parentElement !== container || container.lastElementChild !== pill) {
+          container.appendChild(pill);
           didMountOrMove = true;
         }
+        syncMenuBarPillMargins(container);
+      } else {
         if (pill.style.marginLeft) {
           pill.style.marginLeft = '';
         }
         if (pill.style.marginRight) {
           pill.style.marginRight = '';
         }
-        if (pill.parentElement !== targetContainer || targetContainer.firstElementChild !== pill) {
-          targetContainer.insertBefore(pill, targetContainer.firstChild);
+        // Keep deterministic order: `[micLivePill] -> [activeThreadsPill] -> [usageLimitPill] -> [native controls]`.
+        const activeSibling = hasFeature('activeThreadsIndicator')
+          ? container.querySelector('button[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]')
+          : null;
+        const micSibling = hasFeature('micLiveGuard')
+          ? container.querySelector('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]')
+          : null;
+        const prevSibling =
+          activeSibling && activeSibling.parentElement === container
+            ? activeSibling
+            : micSibling && micSibling.parentElement === container
+              ? micSibling
+              : null;
+        if (prevSibling) {
+          if (pill.parentElement !== container || prevSibling.nextElementSibling !== pill) {
+            container.insertBefore(pill, prevSibling.nextSibling);
+            didMountOrMove = true;
+          }
+        } else if (pill.parentElement !== container || container.firstElementChild !== pill) {
+          container.insertBefore(pill, container.firstChild);
           didMountOrMove = true;
         }
-        const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
-        for (let i = 0; i < allPills.length; i++) {
-          if (allPills[i] !== pill) {
-            allPills[i].remove();
+      }
+
+      const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+      for (let i = 0; i < allPills.length; i++) {
+        if (allPills[i] !== pill) {
+          allPills[i].remove();
+        }
+      }
+      if (!quotaGroupsCache && !quotaFetchInFlight && Date.now() - lastEmptyQuotaFetchTs >= 15000) {
+        fetchQuotaGroups(false);
+      }
+      if (shouldRefreshUsagePillUI(pill, didMountOrMove)) {
+        updateUsageLimitPillUI();
+      }
+    }
+
+    // Internal proactive tags mirroring Antigravity's `Koa` set so background housekeeping jobs
+    // never inflate the user's top-bar active-thread count.
+    const INTERNAL_PROACTIVE_TAGS = new Set([
+      'proactive_swarm_coordinator',
+      'proactive_internal_scan',
+      'proactive_work_ahead',
+      'proactive_briefing_gen',
+      'proactive_html_refresh',
+      'proactive_outcome_grader'
+    ]);
+
+    function isTopLevelUserConversation(summary) {
+      if (!summary || typeof summary !== 'object') return false;
+      if (summary.killed || summary.offlineRemoteControlCache) return false;
+      const annotations = summary.annotations;
+      if (annotations && annotations.archived) return false;
+
+      const meta = summary.trajectoryMetadata;
+      if (meta) {
+        if (meta.parentConversationId || meta.subagentSpec || meta.isBattleModeFork) return false;
+        if (meta.sourceMetadata && meta.sourceMetadata.hideFromConversationList) return false;
+        const cliMode = meta.sourceMetadata ? meta.sourceMetadata.cliInvocationMode : undefined;
+        // Mirror Antigravity 2.43.1 `Xoa`: hide headless PRINT / STREAM_JSON CLI invocations
+        // unless the user resumed them interactively.
+        if (
+          (cliMode === 1 ||
+            cliMode === 2 ||
+            cliMode === 'PRINT' ||
+            cliMode === 'STREAM_JSON' ||
+            cliMode === 'CLI_INVOCATION_MODE_PRINT' ||
+            cliMode === 'CLI_INVOCATION_MODE_STREAM_JSON') &&
+          !(annotations && annotations.interactivelyResumed)
+        ) {
+          return false;
+        }
+      }
+
+      const tType = summary.trajectoryType;
+      if (
+        tType === 22 ||
+        tType === 23 ||
+        tType === 'CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION' ||
+        tType === 'CORTEX_TRAJECTORY_TYPE_COMMIT_MESSAGE_GENERATION'
+      ) {
+        return false;
+      }
+
+      const tags = [];
+      if (annotations && Array.isArray(annotations.tags)) {
+        for (let i = 0; i < annotations.tags.length; i++) tags.push(annotations.tags[i]);
+      }
+      if (meta && Array.isArray(meta.tags)) {
+        for (let i = 0; i < meta.tags.length; i++) tags.push(meta.tags[i]);
+      }
+      if (tags.length > 0) {
+        const hasProactiveActed = tags.indexOf('proactive_acted') !== -1;
+        if (!hasProactiveActed) {
+          for (let i = 0; i < tags.length; i++) {
+            const tag = tags[i];
+            if (INTERNAL_PROACTIVE_TAGS.has(tag) || tag === 'proactive_chat') {
+              return false;
+            }
+          }
+          // Mirror Antigravity 2.43.1 `jo`: hide `proactive`-tagged threads without `proactive_acted`.
+          if (tags.indexOf('proactive') !== -1) {
+            return false;
           }
         }
-        if (!quotaGroupsCache && !quotaFetchInFlight) {
-          fetchQuotaGroups(false);
+      }
+      return true;
+    }
+
+    function classifyThreadActivity(summary, hasWaitingSubagent, hasRunningSubagent) {
+      if (!summary || typeof summary !== 'object' || summary.killed) return null;
+      const status = summary.status;
+      const hasWaiting =
+        (Array.isArray(summary.waitingSteps) && summary.waitingSteps.length > 0) ||
+        Boolean(hasWaitingSubagent);
+      const isCanceling = status === 3 || status === 'CASCADE_RUN_STATUS_CANCELING';
+      const isRunningStatus =
+        status === 2 ||
+        status === 'CASCADE_RUN_STATUS_RUNNING' ||
+        status === 4 ||
+        status === 'CASCADE_RUN_STATUS_BUSY';
+      const isWorking = Boolean(
+        isRunningStatus || summary.notFullyIdle || summary.hasRunningSubagents || hasRunningSubagent
+      );
+      if (hasWaiting) return 'waiting';
+      if (isCanceling) return 'canceling';
+      if (isWorking) return 'running';
+      return null;
+    }
+
+    /**
+     * Subscribes once to `conversationLocations.locationsProvider.onDidChange` so peer computer
+     * display names update immediately in the Active Threads pill and popover instead of waiting
+     * for the next Redux update or 15s fallback poll.
+     */
+    function ensureLocationsProviderSubscribed(locProvider) {
+      if (!hasFeature('activeThreadsIndicator') && !hasFeature('recentThreadsInPopover')) return;
+      if (!locProvider || typeof locProvider.onDidChange !== 'function' || locProvider === subscribedLocationsProvider) {
+        return;
+      }
+      subscribedLocationsProvider = locProvider;
+      try {
+        locProvider.onDidChange(() => {
+          if (pendingLocationsSyncScheduled) return;
+          pendingLocationsSyncScheduled = true;
+          queueMicrotask(() => {
+            pendingLocationsSyncScheduled = false;
+            if (hasFeature('activeThreadsIndicator')) {
+              try { updateActiveThreadsPillUI(); } catch {}
+            }
+          });
+        });
+      } catch {
+        subscribedLocationsProvider = null;
+      }
+    }
+
+    /**
+     * Reads Antigravity's live `conversationLocations` feature object (exposing
+     * `locationsProvider`, `locationIdForConversation`, and `locationIdForProject`)
+     * from `FeatureManager` so every thread row can identify whether it runs on
+     * `This computer`, a remote peer computer, or `Cloud`.
+     */
+    function getConversationLocationsContext() {
+      if (!cachedFeatureManager && typeof captureFeatureManagerFromDom === 'function') {
+        try { captureFeatureManagerFromDom(); } catch {}
+      }
+      let convLoc = null;
+      if (cachedFeatureManager && typeof cachedFeatureManager.get === 'function') {
+        try { convLoc = cachedFeatureManager.get('conversationLocations') || null; } catch {}
+      }
+      if (convLoc && convLoc.locationsProvider) {
+        ensureLocationsProviderSubscribed(convLoc.locationsProvider);
+      }
+      const locById = new Map();
+      const rawList =
+        convLoc && convLoc.locationsProvider && typeof convLoc.locationsProvider.getState === 'function'
+          ? convLoc.locationsProvider.getState()
+          : null;
+      if (Array.isArray(rawList)) {
+        for (let i = 0; i < rawList.length; i++) {
+          const loc = rawList[i];
+          if (loc && loc.id) {
+            locById.set(loc.id, loc);
+          }
         }
-        if (shouldRefreshUsagePillUI(pill, didMountOrMove)) {
-          updateUsageLimitPillUI();
+      }
+      return { convLoc, locById };
+    }
+
+    /**
+     * Extracts the `rc~<instanceId>` prefix from a federated Remote Control conversation
+     * or project ID (`rc~<instanceId>~<nativeId>`).
+     */
+    function extractRcLocationId(idStr) {
+      if (typeof idStr !== 'string' || idStr.indexOf('rc~') !== 0) return null;
+      const parts = idStr.split('~');
+      return parts.length >= 3 && parts[1] ? 'rc~' + parts[1] : null;
+    }
+
+    /**
+     * Resolves a thread's owning execution device into `{ deviceKind, deviceLabel, locationId }`:
+     * - `local`: `'This computer'` (or native localized label)
+     * - `remote`: peer computer display name from `locationsProvider`, or short `Remote <id>` fallback
+     * - `cloud`: `'Cloud'` (or native cloud location label)
+     */
+    function resolveThreadDevice(cascadeId, summary, projectId, locCtx) {
+      const convLoc = locCtx && locCtx.convLoc;
+      const locById = locCtx && locCtx.locById;
+      let locationId = null;
+
+      if (convLoc && typeof convLoc.locationIdForConversation === 'function' && cascadeId) {
+        try { locationId = convLoc.locationIdForConversation(cascadeId) || null; } catch {}
+      }
+      if (!locationId) {
+        locationId = extractRcLocationId(cascadeId) || extractRcLocationId(projectId) || null;
+      }
+      if (!locationId && convLoc && projectId && typeof convLoc.locationIdForProject === 'function') {
+        try { locationId = convLoc.locationIdForProject(projectId) || null; } catch {}
+      }
+      if (
+        !locationId &&
+        summary &&
+        (summary.cloud || (summary.trajectoryMetadata && summary.trajectoryMetadata.cloud))
+      ) {
+        locationId = 'cloud';
+      }
+      if (!locationId) {
+        locationId = 'local';
+      }
+
+      const loc = locById ? locById.get(locationId) : null;
+      if (locationId === 'cloud' || (loc && loc.kind === 'cloud')) {
+        return {
+          deviceKind: 'cloud',
+          deviceLabel: (loc && typeof loc.label === 'string' && loc.label.trim()) || 'Cloud',
+          locationId: locationId || 'cloud'
+        };
+      }
+      if (
+        (locationId && locationId.indexOf('rc~') === 0) ||
+        (loc && loc.id && loc.id !== 'local' && loc.kind === 'machine')
+      ) {
+        const shortId = String(locationId || (loc && loc.id) || '')
+          .replace(/^rc~/, '')
+          .slice(0, 8);
+        return {
+          deviceKind: 'remote',
+          deviceLabel: (loc && typeof loc.label === 'string' && loc.label.trim()) || ('Remote ' + shortId),
+          locationId: locationId || (loc && loc.id) || 'remote'
+        };
+      }
+      return {
+        deviceKind: 'local',
+        deviceLabel: (loc && typeof loc.label === 'string' && loc.label.trim()) || 'This computer',
+        locationId: 'local'
+      };
+    }
+
+    function buildDeviceIconSvg(deviceKind) {
+      if (deviceKind === 'cloud') {
+        return (
+          '<svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0">' +
+          '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"></path>' +
+          '</svg>'
+        );
+      }
+      if (deviceKind === 'remote') {
+        return (
+          '<svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0">' +
+          '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"></path>' +
+          '</svg>'
+        );
+      }
+      return (
+        '<svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0">' +
+        '<rect width="20" height="14" x="2" y="3" rx="2"></rect>' +
+        '<line x1="8" x2="16" y1="21" y2="21"></line>' +
+        '<line x1="12" x2="12" y1="17" y2="21"></line>' +
+        '</svg>'
+      );
+    }
+
+    function renderDeviceChipHtml(deviceKind, deviceLabel) {
+      const kind = deviceKind === 'remote' || deviceKind === 'cloud' ? deviceKind : 'local';
+      const label = deviceLabel || (kind === 'cloud' ? 'Cloud' : kind === 'remote' ? 'Remote' : 'This computer');
+      return (
+        '<span class="agy-at-device-chip" data-device="' +
+        escapeHtml(kind) +
+        '" title="' +
+        escapeHtml(label) +
+        '">' +
+        buildDeviceIconSvg(kind) +
+        '<span class="truncate">' +
+        escapeHtml(label) +
+        '</span>' +
+        '</span>'
+      );
+    }
+
+    /**
+     * Collects live active top-level conversations directly from Antigravity's Redux store
+     * (`trajectorySummaries.summaries`, `trajectorySummaries.indexes`, `sidebarProjects.projects`,
+     * and `conversation.startingConversations`), excluding child subagents from the headline count
+     * while surfacing running subagent counts and owning device labels as per-row metadata.
+     */
+    function collectActiveThreads() {
+      ensureCoreContexts();
+      const locCtx = getConversationLocationsContext();
+      const state = cachedReduxStore && typeof cachedReduxStore.getState === 'function'
+        ? cachedReduxStore.getState()
+        : null;
+      const ts = state && state.trajectorySummaries ? state.trajectorySummaries : null;
+      const summaries = ts && ts.summaries && typeof ts.summaries === 'object' ? ts.summaries : {};
+      const pendingWorking =
+        ts && ts.pendingWorking && typeof ts.pendingWorking === 'object' ? ts.pendingWorking : null;
+      const indexes = ts && ts.indexes && typeof ts.indexes === 'object' ? ts.indexes : null;
+      const activeSubagentsByParent =
+        indexes && indexes.activeSubagentsByParent && typeof indexes.activeSubagentsByParent === 'object'
+          ? indexes.activeSubagentsByParent
+          : null;
+
+      const projectNames = new Map();
+      const sidebarProjects =
+        state && state.sidebarProjects && Array.isArray(state.sidebarProjects.projects)
+          ? state.sidebarProjects.projects
+          : [];
+      for (let i = 0; i < sidebarProjects.length; i++) {
+        const proj = sidebarProjects[i];
+        if (proj && proj.id && proj.name && !projectNames.has(proj.id)) {
+          projectNames.set(proj.id, proj.name);
+        }
+      }
+
+      const convoState = state && state.conversation ? state.conversation.convoState : null;
+      const currentCascadeId = convoState && convoState.type === 'active' ? convoState.cascadeId : null;
+
+      // Fallback subagent count map built from `summaries` when `indexes.activeSubagentsByParent`
+      // is absent or has not populated a parent bucket yet, plus waiting subagent rollup mirroring
+      // Antigravity 2.43.1 `PIa`.
+      const scannedSubagentCounts = new Map();
+      const waitingSubagentParents = new Set();
+      const summaryIds = Object.keys(summaries);
+      for (let i = 0; i < summaryIds.length; i++) {
+        const id = summaryIds[i];
+        const s = summaries[id];
+        if (!s || typeof s !== 'object' || s.killed) continue;
+        const parentId = s.trajectoryMetadata && s.trajectoryMetadata.parentConversationId;
+        if (!parentId) continue;
+        const st = s.status;
+        const childWaiting = Array.isArray(s.waitingSteps) && s.waitingSteps.length > 0;
+        const childActive = Boolean(
+          s.notFullyIdle ||
+            st === 2 ||
+            st === 'CASCADE_RUN_STATUS_RUNNING' ||
+            st === 4 ||
+            st === 'CASCADE_RUN_STATUS_BUSY' ||
+            childWaiting
+        );
+        if (childActive || childWaiting) {
+          let anc = parentId;
+          const visited = new Set();
+          let hops = 0;
+          while (anc && !visited.has(anc) && hops < 6) {
+            visited.add(anc);
+            if (childActive) {
+              scannedSubagentCounts.set(anc, (scannedSubagentCounts.get(anc) || 0) + 1);
+            }
+            if (childWaiting) {
+              waitingSubagentParents.add(anc);
+            }
+            const ancSummary = summaries[anc];
+            anc =
+              ancSummary && ancSummary.trajectoryMetadata && ancSummary.trajectoryMetadata.parentConversationId
+                ? ancSummary.trajectoryMetadata.parentConversationId
+                : null;
+            hops++;
+          }
+        }
+      }
+
+      const getRunningSubagentCount = (cascadeId) => {
+        let indexedCount = 0;
+        if (activeSubagentsByParent && activeSubagentsByParent[cascadeId]) {
+          const entry = activeSubagentsByParent[cascadeId];
+          if (Array.isArray(entry)) {
+            indexedCount = entry.length;
+          } else if (typeof entry === 'object') {
+            indexedCount = Object.keys(entry).length;
+          }
+        }
+        return Math.max(indexedCount, scannedSubagentCounts.get(cascadeId) || 0);
+      };
+
+      const items = [];
+      const seenIds = new Set();
+      let runningCount = 0;
+      let waitingCount = 0;
+      let cancelingCount = 0;
+
+      for (let i = 0; i < summaryIds.length; i++) {
+        const cascadeId = summaryIds[i];
+        const summary = summaries[cascadeId];
+        if (!isTopLevelUserConversation(summary)) continue;
+        const subagentCount = getRunningSubagentCount(cascadeId);
+        const hasWaitingSub = waitingSubagentParents.has(cascadeId);
+        let activity = classifyThreadActivity(summary, hasWaitingSub, subagentCount > 0);
+        if (!activity && pendingWorking && Object.prototype.hasOwnProperty.call(pendingWorking, cascadeId)) {
+          activity = 'running';
+        }
+        if (!activity) continue;
+
+        seenIds.add(cascadeId);
+        if (activity === 'waiting') waitingCount++;
+        else if (activity === 'canceling') cancelingCount++;
+        else runningCount++;
+
+        const meta = summary.trajectoryMetadata || {};
+        const annotations = summary.annotations || {};
+        const rawTitle =
+          (typeof annotations.title === 'string' && annotations.title.trim()) ||
+          (annotations.coordinator ? 'Coordinator' : '') ||
+          (typeof summary.summary === 'string' && summary.summary.trim()) ||
+          '';
+        const title = rawTitle || 'Conversation ' + cascadeId.slice(0, 8);
+        const projectId = meta.projectId;
+        const projectName =
+          projectId && projectId !== 'outside-of-project' && projectNames.has(projectId)
+            ? projectNames.get(projectId)
+            : 'Standalone';
+        const modDate = parseResetDate(summary.lastModifiedTime) || parseResetDate(summary.lastUserInputTime);
+        const device = resolveThreadDevice(cascadeId, summary, projectId, locCtx);
+        const obsModel = hasFeature('accurateThreadModelSync')
+          ? extractObservedModelForConvo(cascadeId) || observedThreadModelByConvo.get(cascadeId) || null
+          : null;
+
+        items.push({
+          cascadeId,
+          state: activity,
+          title,
+          projectName,
+          isCloud: device.deviceKind === 'cloud',
+          deviceKind: device.deviceKind,
+          deviceLabel: device.deviceLabel,
+          observedModelLabel: obsModel ? obsModel.shortLabel : '',
+          activeSubagents: subagentCount,
+          isCurrent: cascadeId === currentCascadeId,
+          sortTs: modDate ? modDate.getTime() : 0
+        });
+      }
+
+      if (pendingWorking) {
+        const pendingIds = Object.keys(pendingWorking);
+        for (let i = 0; i < pendingIds.length; i++) {
+          const cascadeId = pendingIds[i];
+          if (!cascadeId || seenIds.has(cascadeId)) continue;
+          // If the summary exists it was already filtered out by `isTopLevelUserConversation`.
+          if (Object.prototype.hasOwnProperty.call(summaries, cascadeId)) continue;
+          seenIds.add(cascadeId);
+          runningCount++;
+          const device = resolveThreadDevice(cascadeId, null, null, locCtx);
+          items.push({
+            cascadeId,
+            state: 'running',
+            title: 'Conversation ' + cascadeId.slice(0, 8),
+            projectName: 'Standalone',
+            isCloud: device.deviceKind === 'cloud',
+            deviceKind: device.deviceKind,
+            deviceLabel: device.deviceLabel,
+            activeSubagents: 0,
+            isCurrent: cascadeId === currentCascadeId,
+            sortTs: Date.now()
+          });
+        }
+      }
+
+      const starting =
+        state && state.conversation && Array.isArray(state.conversation.startingConversations)
+          ? state.conversation.startingConversations
+          : [];
+      for (let i = 0; i < starting.length; i++) {
+        const s = starting[i];
+        if (!s || !s.conversationId || seenIds.has(s.conversationId)) continue;
+        if (s.status && s.status !== 'creating' && s.status !== 'sendingInitial') continue;
+        seenIds.add(s.conversationId);
+        runningCount++;
+        const rawTitle =
+          (typeof s.title === 'string' && s.title.trim()) ||
+          (typeof s.prompt === 'string' && s.prompt.trim()) ||
+          'Starting conversation...';
+        const projectName =
+          s.projectId && s.projectId !== 'outside-of-project' && projectNames.has(s.projectId)
+            ? projectNames.get(s.projectId)
+            : 'Standalone';
+        const device = resolveThreadDevice(s.conversationId, s, s.projectId, locCtx);
+        items.push({
+          cascadeId: s.conversationId,
+          state: 'running',
+          title: rawTitle,
+          projectName,
+          isCloud: device.deviceKind === 'cloud',
+          deviceKind: device.deviceKind,
+          deviceLabel: device.deviceLabel,
+          activeSubagents: 0,
+          isCurrent: s.conversationId === currentCascadeId,
+          sortTs: Date.now()
+        });
+      }
+
+      let localCount = 0;
+      let remoteCount = 0;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].deviceKind === 'local') localCount++;
+        else remoteCount++;
+      }
+
+      const priority = { waiting: 0, running: 1, canceling: 2 };
+      items.sort((a, b) => {
+        const pa = priority[a.state] !== undefined ? priority[a.state] : 3;
+        const pb = priority[b.state] !== undefined ? priority[b.state] : 3;
+        if (pa !== pb) return pa - pb;
+        if (a.sortTs !== b.sortTs) return b.sortTs - a.sortTs;
+        return a.cascadeId.localeCompare(b.cascadeId);
+      });
+
+      const total = items.length;
+      const pillState = total === 0 ? 'idle' : waitingCount === total ? 'waiting' : 'running';
+
+      return {
+        items,
+        total,
+        runningCount,
+        waitingCount,
+        cancelingCount,
+        localCount,
+        remoteCount,
+        pillState
+      };
+    }
+
+    /**
+     * Recursively finds a split-layout leaf pane matching `cascadeId` and counts total leaf panes.
+     */
+    function inspectLayoutNodeForCascade(node, cascadeId) {
+      if (!node || typeof node !== 'object') {
+        return { matchedPane: null, paneCount: 0 };
+      }
+      if (node.type === 'pane') {
+        return {
+          matchedPane: node.cascadeId === cascadeId ? node : null,
+          paneCount: 1
+        };
+      }
+      const children = Array.isArray(node.children) ? node.children : [];
+      let matchedPane = null;
+      let paneCount = 0;
+      for (let i = 0; i < children.length; i++) {
+        const sub = inspectLayoutNodeForCascade(children[i], cascadeId);
+        paneCount += sub.paneCount;
+        if (!matchedPane && sub.matchedPane) {
+          matchedPane = sub.matchedPane;
+        }
+      }
+      return { matchedPane, paneCount };
+    }
+
+    /**
+     * Navigates directly to a conversation thread:
+     * - If the thread is already open inside a split pane, focuses that pane without collapsing split view.
+     * - Otherwise routes natively via TanStack Router (`/c/$cascadeId`).
+     * - Falls back to clicking a matching sidebar link or dispatching `conversation/setCascadeId`.
+     */
+    function navigateToConversation(cascadeId) {
+      if (!cascadeId) return;
+      ensureCoreContexts();
+
+      const state =
+        cachedReduxStore && typeof cachedReduxStore.getState === 'function'
+          ? cachedReduxStore.getState()
+          : null;
+      const rootNode = state && state.multiConvoLayout ? state.multiConvoLayout.rootNode : null;
+      if (rootNode) {
+        const { matchedPane, paneCount } = inspectLayoutNodeForCascade(rootNode, cascadeId);
+        if (matchedPane && matchedPane.id && typeof cachedReduxStore.dispatch === 'function') {
+          try {
+            cachedReduxStore.dispatch({
+              type: 'multiConvoLayout/setFocusedPane',
+              payload: matchedPane.id
+            });
+          } catch {}
+          if (paneCount > 1 && cachedRouter && typeof cachedRouter.navigate === 'function') {
+            try {
+              cachedRouter.navigate({
+                search: (prev) => Object.assign({}, prev || {}, { focused: cascadeId }),
+                replace: true
+              });
+            } catch {}
+          }
+          return;
+        }
+      }
+
+      if (cachedRouter && typeof cachedRouter.navigate === 'function') {
+        try {
+          cachedRouter.navigate({
+            to: '/c/$cascadeId',
+            params: { cascadeId },
+            search: (prev) => {
+              const next = Object.assign({}, prev || {});
+              delete next.q;
+              delete next.message;
+              delete next.sideThread;
+              delete next.panel;
+              delete next.customizationsLocationId;
+              delete next.focused;
+              return next;
+            }
+          });
+          return;
+        } catch {}
+      }
+
+      // Fallback: click a mounted sidebar link if present.
+      const links = document.querySelectorAll('a[href*="/c/"]');
+      for (let i = 0; i < links.length; i++) {
+        const href = links[i].getAttribute('href') || '';
+        if (href.indexOf('/c/' + cascadeId) !== -1 || href.indexOf('/c/' + encodeURIComponent(cascadeId)) !== -1) {
+          links[i].click();
+          return;
+        }
+      }
+
+      if (cachedReduxStore && typeof cachedReduxStore.dispatch === 'function') {
+        try {
+          cachedReduxStore.dispatch({
+            type: 'conversation/setCascadeId',
+            payload: { cascadeId }
+          });
+        } catch {}
+      }
+    }
+
+    function scheduleHideActiveThreadsPopover() {
+      if (activeThreadsPopoverHoverTimer) clearTimeout(activeThreadsPopoverHoverTimer);
+      activeThreadsPopoverHoverTimer = setTimeout(() => {
+        activeThreadsPopoverHoverTimer = null;
+        hideActiveThreadsPopover();
+      }, 220);
+    }
+
+    function formatActiveThreadsHeaderMeta(data) {
+      if (!data || data.total === 0) return 'Idle';
+      const parts = [];
+      if (data.waitingCount > 0) parts.push(data.waitingCount + ' needs input');
+      if (data.runningCount > 0) parts.push(data.runningCount + ' running');
+      if (data.cancelingCount > 0) parts.push(data.cancelingCount + ' canceling');
+      if (data.remoteCount > 0) {
+        if (data.localCount > 0) {
+          parts.push(data.localCount + ' local \u00b7 ' + data.remoteCount + ' remote');
+        } else {
+          parts.push(data.remoteCount + ' remote');
+        }
+      }
+      return parts.join(' \u00b7 ') || data.total + ' active';
+    }
+
+    /**
+     * Tracks the most recently visited and previous active conversation IDs so `Alt+Q`
+     * (under `recentThreadsInPopover`) can bounce cleanly between threads.
+     */
+    function trackVisitedConversation() {
+      if (!cachedReduxStore || typeof cachedReduxStore.getState !== 'function') return;
+      const state = cachedReduxStore.getState();
+      const convoState = state && state.conversation ? state.conversation.convoState : null;
+      const activeId = convoState && convoState.type === 'active' ? convoState.cascadeId : null;
+      if (activeId && activeId !== lastVisitedCascadeId) {
+        if (lastVisitedCascadeId) {
+          previousCascadeId = lastVisitedCascadeId;
+        }
+        lastVisitedCascadeId = activeId;
+      }
+    }
+
+    function formatRelativeAge(tsMs) {
+      if (!tsMs || tsMs <= 0) return '';
+      const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+      if (diffSec < 60) return 'now';
+      const diffMin = Math.floor(diffSec / 60);
+      if (diffMin < 60) return diffMin + 'm ago';
+      const diffHr = Math.floor(diffMin / 60);
+      if (diffHr < 24) return diffHr + 'h ago';
+      const diffDay = Math.floor(diffHr / 24);
+      return diffDay + 'd ago';
+    }
+
+    /**
+     * Collects top non-active unread and recently updated conversations for the optional,
+     * independently revertible `Recent & Unread` section in `#agy-active-threads-popover`.
+     * Mirrors Antigravity's native unread predicate (`markedAsUnread` or `lastModifiedTime > lastViewTime`).
+     */
+    function collectRecentAndUnreadThreads(activeIdSet, limit) {
+      const cap = typeof limit === 'number' && limit > 0 ? limit : 5;
+      ensureCoreContexts();
+      const locCtx = getConversationLocationsContext();
+      const state =
+        cachedReduxStore && typeof cachedReduxStore.getState === 'function'
+          ? cachedReduxStore.getState()
+          : null;
+      const ts = state && state.trajectorySummaries ? state.trajectorySummaries : null;
+      const summaries = ts && ts.summaries && typeof ts.summaries === 'object' ? ts.summaries : {};
+      const localViewed =
+        state && state.conversation && state.conversation.localLastViewedTimes
+          ? state.conversation.localLastViewedTimes
+          : {};
+      const convoState = state && state.conversation ? state.conversation.convoState : null;
+      const currentCascadeId = convoState && convoState.type === 'active' ? convoState.cascadeId : null;
+
+      const projectNames = new Map();
+      const sidebarProjects =
+        state && state.sidebarProjects && Array.isArray(state.sidebarProjects.projects)
+          ? state.sidebarProjects.projects
+          : [];
+      for (let i = 0; i < sidebarProjects.length; i++) {
+        const proj = sidebarProjects[i];
+        if (proj && proj.id && proj.name && !projectNames.has(proj.id)) {
+          projectNames.set(proj.id, proj.name);
+        }
+      }
+
+      const candidates = [];
+      const ids = Object.keys(summaries);
+      for (let i = 0; i < ids.length; i++) {
+        const cascadeId = ids[i];
+        if (activeIdSet && activeIdSet.has(cascadeId)) continue;
+        const summary = summaries[cascadeId];
+        if (!isTopLevelUserConversation(summary)) continue;
+
+        const modDate = parseResetDate(summary.lastModifiedTime) || parseResetDate(summary.lastUserInputTime);
+        const modMs = modDate ? modDate.getTime() : 0;
+        const annotations = summary.annotations || {};
+        const meta = summary.trajectoryMetadata || {};
+        const isCurrent = cascadeId === currentCascadeId;
+
+        const serverViewDate = parseResetDate(annotations.lastUserViewTime);
+        const serverViewMs = serverViewDate ? serverViewDate.getTime() : 0;
+        const localViewSec = typeof localViewed[cascadeId] === 'number' ? localViewed[cascadeId] : 0;
+        const lastViewMs = Math.max(serverViewMs, localViewSec * 1000);
+        const isUnread =
+          !isCurrent && (Boolean(annotations.markedAsUnread) || (modMs > 0 && modMs > lastViewMs + 1000));
+
+        const rawTitle =
+          (typeof annotations.title === 'string' && annotations.title.trim()) ||
+          (annotations.coordinator ? 'Coordinator' : '') ||
+          (typeof summary.summary === 'string' && summary.summary.trim()) ||
+          '';
+        const title = rawTitle || 'Conversation ' + cascadeId.slice(0, 8);
+        const projectId = meta.projectId;
+        const projectName =
+          projectId && projectId !== 'outside-of-project' && projectNames.has(projectId)
+            ? projectNames.get(projectId)
+            : 'Standalone';
+        const device = resolveThreadDevice(cascadeId, summary, projectId, locCtx);
+
+        candidates.push({
+          cascadeId,
+          title,
+          projectName,
+          isCloud: device.deviceKind === 'cloud',
+          deviceKind: device.deviceKind,
+          deviceLabel: device.deviceLabel,
+          isCurrent,
+          isUnread,
+          modMs
+        });
+      }
+
+      candidates.sort((a, b) => {
+        if (a.isUnread !== b.isUnread) return a.isUnread ? -1 : 1;
+        if (a.modMs !== b.modMs) return b.modMs - a.modMs;
+        return a.cascadeId.localeCompare(b.cascadeId);
+      });
+
+      return candidates.slice(0, cap);
+    }
+
+    function renderActiveThreadsPopover(anchorBtn, precomputed) {
+      hideUsageLimitPopover();
+      hideMicLivePopover();
+      let popover = document.getElementById(ACTIVE_THREADS_POPOVER_ID);
+      if (!popover) {
+        popover = document.createElement('div');
+        popover.id = ACTIVE_THREADS_POPOVER_ID;
+        popover.style.webkitAppRegion = 'no-drag';
+        popover.innerHTML =
+          '<div class="agy-at-header">' +
+          '<span class="agy-at-title">Active Threads</span>' +
+          '<span class="agy-at-meta" data-agy-at-meta="true"></span>' +
+          '</div>' +
+          '<div class="agy-at-body" data-agy-at-body="true"></div>';
+
+        popover.addEventListener('mouseenter', () => {
+          if (activeThreadsPopoverHoverTimer) {
+            clearTimeout(activeThreadsPopoverHoverTimer);
+            activeThreadsPopoverHoverTimer = null;
+          }
+        });
+        popover.addEventListener('mouseleave', () => {
+          if (!activeThreadsPopoverPinnedOpen) {
+            scheduleHideActiveThreadsPopover();
+          }
+        });
+        popover.addEventListener('click', (e) => {
+          const rowBtn =
+            e.target && typeof e.target.closest === 'function'
+              ? e.target.closest('button.agy-at-row[data-cascade-id]')
+              : null;
+          if (!rowBtn) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const targetId = rowBtn.getAttribute('data-cascade-id');
+          hideActiveThreadsPopover();
+          if (targetId) {
+            navigateToConversation(targetId);
+          }
+        });
+        document.body.appendChild(popover);
+      }
+
+      const data = precomputed || collectActiveThreads();
+      const showRecent = hasFeature('recentThreadsInPopover');
+      const recentItems = showRecent
+        ? collectRecentAndUnreadThreads(new Set(data.items.map((it) => it.cascadeId)), 5)
+        : [];
+      const metaEl = popover.querySelector('[data-agy-at-meta="true"]');
+      const bodyEl = popover.querySelector('[data-agy-at-body="true"]');
+      if (!bodyEl) return;
+
+      const popSig =
+        data.total +
+        '|' +
+        data.waitingCount +
+        '|' +
+        data.runningCount +
+        '|' +
+        (data.remoteCount || 0) +
+        '|' +
+        data.items
+          .map((it) => it.cascadeId + ':' + it.state + ':' + it.title + ':' + it.projectName + ':' + it.deviceKind + ':' + it.deviceLabel + ':' + (it.observedModelLabel || '') + ':' + it.activeSubagents + ':' + (it.isCurrent ? '1' : '0'))
+          .join(';') +
+        '|R:' +
+        (showRecent ? '1' : '0') +
+        ':' +
+        recentItems
+          .map((it) => it.cascadeId + ':' + (it.isUnread ? 'U' : 'R') + ':' + it.title + ':' + it.deviceKind + ':' + it.deviceLabel + ':' + formatRelativeAge(it.modMs) + ':' + (it.isCurrent ? '1' : '0'))
+          .join(';');
+
+      if (popSig !== lastActiveThreadsPopoverSignature || bodyEl.childElementCount === 0) {
+        lastActiveThreadsPopoverSignature = popSig;
+        if (metaEl) {
+          metaEl.textContent = formatActiveThreadsHeaderMeta(data);
+        }
+
+        let html = '';
+        if (data.total === 0) {
+          html += '<div class="agy-at-empty">No active threads running</div>';
+        } else {
+          html += '<div class="agy-at-list">';
+          for (let i = 0; i < data.items.length; i++) {
+            const it = data.items[i];
+            const badgeText =
+              it.state === 'waiting' ? 'Needs input' : it.state === 'canceling' ? 'Canceling' : 'Running';
+            const metaBits = [it.projectName];
+            if (it.activeSubagents > 0) {
+              metaBits.push(it.activeSubagents + (it.activeSubagents === 1 ? ' subagent' : ' subagents'));
+            }
+            if (it.observedModelLabel) {
+              metaBits.push(it.observedModelLabel);
+            }
+            if (it.isCurrent) metaBits.push('Viewing');
+
+            html +=
+              '<button type="button" class="agy-at-row" data-cascade-id="' +
+              escapeHtml(it.cascadeId) +
+              '" data-kind="' +
+              escapeHtml(it.state) +
+              '" data-current="' +
+              (it.isCurrent ? 'true' : 'false') +
+              '" data-device="' +
+              escapeHtml(it.deviceKind || 'local') +
+              '">' +
+              '<div class="agy-at-row-top">' +
+              '<span class="agy-at-row-left">' +
+              '<span class="agy-at-row-dot" data-kind="' +
+              escapeHtml(it.state) +
+              '" aria-hidden="true"></span>' +
+              '<span class="agy-at-row-name">' +
+              escapeHtml(it.title) +
+              '</span>' +
+              '</span>' +
+              '<span class="agy-at-badge" data-kind="' +
+              escapeHtml(it.state) +
+              '">' +
+              escapeHtml(badgeText) +
+              '</span>' +
+              '</div>' +
+              '<div class="agy-at-row-sub">' +
+              '<span class="agy-at-row-sub-text">' +
+              escapeHtml(metaBits.join(' \u00b7 ')) +
+              '</span>' +
+              renderDeviceChipHtml(it.deviceKind, it.deviceLabel) +
+              '</div>' +
+              '</button>';
+          }
+          html += '</div>';
+        }
+
+        if (showRecent && recentItems.length > 0) {
+          html +=
+            '<div class="agy-at-divider"></div>' +
+            '<div class="agy-at-section-hdr">' +
+            '<span>Recent &amp; Unread</span>' +
+            '<span class="agy-at-section-hint">Alt+Q previous</span>' +
+            '</div>' +
+            '<div class="agy-at-list">';
+          for (let i = 0; i < recentItems.length; i++) {
+            const it = recentItems[i];
+            const kind = it.isUnread ? 'unread' : 'recent';
+            const ageText = formatRelativeAge(it.modMs);
+            const metaBits = [it.projectName];
+            if (it.isCurrent) metaBits.push('Viewing');
+            const rightEl = it.isUnread
+              ? '<span class="agy-at-badge" data-kind="unread">Unread</span>'
+              : ageText
+                ? '<span class="agy-at-age">' + escapeHtml(ageText) + '</span>'
+                : '';
+
+            html +=
+              '<button type="button" class="agy-at-row" data-cascade-id="' +
+              escapeHtml(it.cascadeId) +
+              '" data-kind="' +
+              kind +
+              '" data-current="' +
+              (it.isCurrent ? 'true' : 'false') +
+              '" data-device="' +
+              escapeHtml(it.deviceKind || 'local') +
+              '">' +
+              '<div class="agy-at-row-top">' +
+              '<span class="agy-at-row-left">' +
+              '<span class="agy-at-row-dot" data-kind="' +
+              kind +
+              '" aria-hidden="true"></span>' +
+              '<span class="agy-at-row-name">' +
+              escapeHtml(it.title) +
+              '</span>' +
+              '</span>' +
+              rightEl +
+              '</div>' +
+              '<div class="agy-at-row-sub">' +
+              '<span class="agy-at-row-sub-text">' +
+              escapeHtml(metaBits.join(' \u00b7 ')) +
+              '</span>' +
+              renderDeviceChipHtml(it.deviceKind, it.deviceLabel) +
+              '</div>' +
+              '</button>';
+          }
+          html += '</div>';
+        }
+
+        bodyEl.innerHTML = html;
+      }
+
+      const resolvedAnchor =
+        anchorBtn && anchorBtn.isConnected
+          ? anchorBtn
+          : document.querySelector('button[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]');
+      if (resolvedAnchor) {
+        const rect = resolvedAnchor.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const topPx = Math.round(rect.bottom + 6);
+          const popWidth = popover.offsetWidth || 340;
+          const maxRight = Math.max(8, window.innerWidth - popWidth - 8);
+          const rightPx = Math.max(8, Math.min(maxRight, Math.round(window.innerWidth - rect.right)));
+          popover.style.top = topPx + 'px';
+          popover.style.right = rightPx + 'px';
+        }
+        resolvedAnchor.setAttribute('aria-expanded', 'true');
+      }
+      popover.setAttribute('data-visible', 'true');
+    }
+
+    function updateActiveThreadsPillUI() {
+      const pills = document.querySelectorAll('button[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]');
+      if (pills.length === 0) return;
+
+      const data = collectActiveThreads();
+      const sig =
+        data.pillState +
+        '|' +
+        data.total +
+        '|' +
+        data.waitingCount +
+        '|' +
+        data.cancelingCount +
+        '|' +
+        (data.remoteCount || 0);
+      const ariaLabel =
+        data.total === 0
+          ? '0 active threads'
+          : data.total +
+            (data.total === 1 ? ' active thread' : ' active threads') +
+            (data.waitingCount > 0 ? ' (' + data.waitingCount + ' needs input)' : '') +
+            (data.remoteCount > 0 ? ' (' + data.remoteCount + ' remote)' : '');
+      const titleText =
+        data.total === 0
+          ? 'No active threads running'
+          : formatActiveThreadsHeaderMeta(data) + ' - click to switch threads';
+
+      for (let i = 0; i < pills.length; i++) {
+        const pill = pills[i];
+        if (pill.getAttribute('data-active-sig') === sig && pill.childElementCount > 0) {
+          continue;
+        }
+        pill.setAttribute('data-active-sig', sig);
+        pill.setAttribute('data-active-state', data.pillState);
+        pill.setAttribute('data-active-count', String(data.total));
+        pill.setAttribute('aria-label', ariaLabel);
+        pill.title = titleText;
+        pill.innerHTML =
+          '<span class="agy-at-dot" aria-hidden="true"></span>' +
+          '<span class="tabular-nums leading-none">' +
+          data.total +
+          ' active</span>';
+      }
+      lastActiveThreadsSignature = sig;
+
+      const openPopover = document.getElementById(ACTIVE_THREADS_POPOVER_ID);
+      if (openPopover && openPopover.getAttribute('data-visible') === 'true') {
+        renderActiveThreadsPopover(pills[0], data);
+      }
+    }
+
+    function createActiveThreadsPill() {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('data-testid', ACTIVE_THREADS_PILL_TEST_ID);
+      btn.setAttribute('data-active-state', 'idle');
+      btn.setAttribute('data-active-count', '0');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.className =
+        'inline-flex items-center gap-1.5 px-2 h-7 rounded-md transition-colors text-[12px] whitespace-nowrap cursor-pointer select-none outline-none shrink-0';
+      btn.style.webkitAppRegion = 'no-drag';
+
+      btn.addEventListener('mouseenter', () => {
+        if (activeThreadsPopoverHoverTimer) {
+          clearTimeout(activeThreadsPopoverHoverTimer);
+          activeThreadsPopoverHoverTimer = null;
+        }
+        renderActiveThreadsPopover(btn);
+      });
+      btn.addEventListener('mouseleave', () => {
+        if (!activeThreadsPopoverPinnedOpen) {
+          scheduleHideActiveThreadsPopover();
+        }
+      });
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        if (activeThreadsPopoverPinnedOpen) {
+          hideActiveThreadsPopover();
+        } else {
+          activeThreadsPopoverPinnedOpen = true;
+          renderActiveThreadsPopover(btn);
+        }
+      });
+
+      return btn;
+    }
+
+    /**
+     * Mounts a single always-live Active Threads indicator pill immediately to the left of the
+     * Usage Limit pill (or as the first custom control in the top-right toolbar when Usage Limit
+     * is disabled), and subscribes to Redux store updates for zero-latency count transitions.
+     */
+    function mountActiveThreadsPill() {
+      ensureCoreContexts();
+      ensureReduxStoreSubscribed();
+
+      const host = resolveTopBarPillHost();
+      if (!host || !host.container) return;
+
+      const { mode, container } = host;
+      let pill =
+        container.querySelector('button[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]') ||
+        document.querySelector('button[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]');
+      if (!pill) {
+        pill = createActiveThreadsPill();
+      }
+
+      if (mode === 'menubar') {
+        const usageSibling = container.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+        if (usageSibling && usageSibling.parentElement === container) {
+          if (pill.parentElement !== container || pill.nextElementSibling !== usageSibling) {
+            container.insertBefore(pill, usageSibling);
+          }
+        } else if (pill.parentElement !== container || container.lastElementChild !== pill) {
+          container.appendChild(pill);
+        }
+        syncMenuBarPillMargins(container);
+      } else {
+        if (pill.style.marginLeft) {
+          pill.style.marginLeft = '';
+        }
+        if (pill.style.marginRight) {
+          pill.style.marginRight = '';
+        }
+        // Keep deterministic order: `[micLivePill (when live)] -> [activeThreadsPill] -> [usageLimitPill]`.
+        const micSibling = hasFeature('micLiveGuard')
+          ? container.querySelector('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]')
+          : null;
+        if (micSibling && micSibling.parentElement === container) {
+          if (pill.parentElement !== container || micSibling.nextElementSibling !== pill) {
+            container.insertBefore(pill, micSibling.nextSibling);
+          }
+        } else if (pill.parentElement !== container || container.firstElementChild !== pill) {
+          container.insertBefore(pill, container.firstChild);
+        }
+      }
+
+      const allPills = document.querySelectorAll('button[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]');
+      for (let i = 0; i < allPills.length; i++) {
+        if (allPills[i] !== pill) {
+          allPills[i].remove();
+        }
+      }
+
+      updateActiveThreadsPillUI();
+    }
+
+    /**
+     * Reads the live Voice Mode / Antigravity Live session state straight from Antigravity's
+     * native DOM controls (`voice-dock-*` when floating across threads, or `voice-mute-button` /
+     * `voice-end-button` when in-thread) plus the owner thread metadata from React Fiber and Redux.
+     */
+    function inspectVoiceSessionState() {
+      const dockMuteBtn = document.querySelector('[data-testid="voice-dock-mute"]');
+      const dockEndBtn = document.querySelector('[data-testid="voice-dock-end"]');
+      const dockOpenBtn = document.querySelector('[data-testid="voice-dock-open"]');
+      const dockEl = dockMuteBtn
+        ? dockMuteBtn.closest('[data-testid="voice-dock"]')
+        : document.querySelector('[data-testid="voice-dock"]');
+
+      const inlineMuteBtn = document.querySelector('[data-testid="voice-mute-button"]');
+      const inlineEndBtn = document.querySelector('[data-testid="voice-end-button"], [data-testid="voice-call-end"]');
+
+      const muteBtn = dockMuteBtn || inlineMuteBtn || null;
+      const endBtn = dockEndBtn || inlineEndBtn || null;
+      if (!muteBtn && !endBtn) {
+        return { active: false };
+      }
+
+      const isMuted = Boolean(muteBtn && muteBtn.getAttribute('aria-pressed') === 'true');
+      const isCrossThread = Boolean(dockMuteBtn || dockEndBtn || dockEl);
+
+      let ownerCascadeId = null;
+      const fiberTarget = dockEl || dockMuteBtn || dockEndBtn || muteBtn || endBtn;
+      if (isCrossThread && fiberTarget) {
+        let fiber = getReactFiber(fiberTarget);
+        let hops = 0;
+        while (fiber && hops < 40 && !ownerCascadeId) {
+          const p = fiber.memoizedProps;
+          if (p && typeof p === 'object') {
+            if (typeof p.convId === 'string' && p.convId) ownerCascadeId = p.convId;
+            else if (typeof p.cascadeId === 'string' && p.cascadeId) ownerCascadeId = p.cascadeId;
+            else if (typeof p.voiceConvId === 'string' && p.voiceConvId) ownerCascadeId = p.voiceConvId;
+          }
+          fiber = fiber.return;
+          hops++;
+        }
+      }
+      if (!ownerCascadeId && fiberTarget) {
+        const info = inspectFiberAncestors(fiberTarget);
+        if (info && info.cascadeId) ownerCascadeId = info.cascadeId;
+      }
+
+      const state =
+        cachedReduxStore && typeof cachedReduxStore.getState === 'function'
+          ? cachedReduxStore.getState()
+          : null;
+      if (!ownerCascadeId && state && state.conversation && state.conversation.convoState && state.conversation.convoState.type === 'active') {
+        ownerCascadeId = state.conversation.convoState.cascadeId || null;
+      }
+
+      let ownerTitle = '';
+      if (ownerCascadeId && state && state.trajectorySummaries && state.trajectorySummaries.summaries) {
+        const sum = state.trajectorySummaries.summaries[ownerCascadeId];
+        if (sum && typeof sum === 'object') {
+          ownerTitle =
+            (sum.annotations && typeof sum.annotations.title === 'string' && sum.annotations.title.trim()) ||
+            (typeof sum.summary === 'string' && sum.summary.trim()) ||
+            '';
+        }
+      }
+      if (!ownerTitle && dockOpenBtn) {
+        const rawLabel = (dockOpenBtn.getAttribute('aria-label') || '').trim();
+        if (rawLabel) {
+          ownerTitle = rawLabel
+            .replace(/^(open|return to|go to|switch to)\s+/i, '')
+            .replace(/^["']|["']$/g, '')
+            .trim();
+        }
+      }
+      if (!ownerTitle) {
+        ownerTitle = isCrossThread ? 'Other conversation' : 'Current conversation';
+      }
+
+      return {
+        active: true,
+        isMuted,
+        isCrossThread,
+        ownerCascadeId,
+        ownerTitle,
+        muteBtn,
+        endBtn,
+        dockOpenBtn
+      };
+    }
+
+    function toggleVoiceMute() {
+      const info = inspectVoiceSessionState();
+      if (!info.active || !info.muteBtn) return false;
+      info.muteBtn.click();
+      setTimeout(() => {
+        try { updateMicLivePillUI(); } catch {}
+      }, 40);
+      setTimeout(() => {
+        try { updateMicLivePillUI(); } catch {}
+      }, 180);
+      return true;
+    }
+
+    function stopVoiceSession() {
+      const info = inspectVoiceSessionState();
+      if (!info.active || !info.endBtn) return false;
+      info.endBtn.click();
+      hideMicLivePopover();
+      setTimeout(() => {
+        try { mountMicLivePill(); } catch {}
+      }, 80);
+      return true;
+    }
+
+    function scheduleHideMicLivePopover() {
+      if (micLivePopoverHoverTimer) clearTimeout(micLivePopoverHoverTimer);
+      micLivePopoverHoverTimer = setTimeout(() => {
+        micLivePopoverHoverTimer = null;
+        hideMicLivePopover();
+      }, 220);
+    }
+
+    function renderMicLivePopover(anchorBtn, precomputed) {
+      hideUsageLimitPopover();
+      hideActiveThreadsPopover();
+      const info = precomputed || inspectVoiceSessionState();
+      if (!info.active) {
+        hideMicLivePopover();
+        return;
+      }
+
+      let popover = document.getElementById(MIC_LIVE_POPOVER_ID);
+      if (!popover) {
+        popover = document.createElement('div');
+        popover.id = MIC_LIVE_POPOVER_ID;
+        popover.style.webkitAppRegion = 'no-drag';
+        popover.innerHTML =
+          '<div class="agy-mic-header">' +
+          '<span class="agy-mic-title">Voice Session</span>' +
+          '<span class="agy-mic-state-badge" data-agy-mic-badge="true"></span>' +
+          '</div>' +
+          '<div class="agy-mic-body" data-agy-mic-body="true"></div>';
+
+        popover.addEventListener('mouseenter', () => {
+          if (micLivePopoverHoverTimer) {
+            clearTimeout(micLivePopoverHoverTimer);
+            micLivePopoverHoverTimer = null;
+          }
+        });
+        popover.addEventListener('mouseleave', () => {
+          if (!micLivePopoverPinnedOpen) {
+            scheduleHideMicLivePopover();
+          }
+        });
+        popover.addEventListener('click', (e) => {
+          const target = e.target;
+          const actionEl =
+            target && typeof target.closest === 'function' ? target.closest('[data-action]') : null;
+          if (!actionEl) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const action = actionEl.getAttribute('data-action');
+          if (action === 'toggle-mute') {
+            toggleVoiceMute();
+          } else if (action === 'stop-voice') {
+            stopVoiceSession();
+          } else if (action === 'jump-owner') {
+            const ownerId = actionEl.getAttribute('data-cascade-id');
+            const liveInfo = inspectVoiceSessionState();
+            hideMicLivePopover();
+            if (ownerId) {
+              navigateToConversation(ownerId);
+            } else if (liveInfo.dockOpenBtn) {
+              liveInfo.dockOpenBtn.click();
+            }
+          }
+        });
+        document.body.appendChild(popover);
+      }
+
+      const badgeEl = popover.querySelector('[data-agy-mic-badge="true"]');
+      const bodyEl = popover.querySelector('[data-agy-mic-body="true"]');
+      if (badgeEl) {
+        badgeEl.textContent = info.isMuted ? 'MUTED' : 'LIVE';
+        badgeEl.setAttribute('data-kind', info.isMuted ? 'muted' : 'live');
+      }
+      if (bodyEl) {
+        const subText = info.isCrossThread
+          ? 'Active in another thread - click to jump'
+          : 'Active in current thread';
+        bodyEl.innerHTML =
+          '<button type="button" class="agy-mic-owner-row" data-action="jump-owner" data-cascade-id="' +
+          escapeHtml(info.ownerCascadeId || '') +
+          '">' +
+          '<span class="agy-mic-owner-title">' +
+          escapeHtml(info.ownerTitle) +
+          '</span>' +
+          '<span class="agy-mic-owner-sub">' +
+          escapeHtml(subText) +
+          '</span>' +
+          '</button>' +
+          '<div class="agy-mic-actions">' +
+          '<button type="button" class="agy-mic-btn" data-action="toggle-mute" data-kind="' +
+          (info.isMuted ? 'muted' : 'live') +
+          '">' +
+          (info.isMuted ? 'Unmute (Alt+M)' : 'Mute (Alt+M)') +
+          '</button>' +
+          '<button type="button" class="agy-mic-btn agy-mic-btn-stop" data-action="stop-voice">End Voice</button>' +
+          '</div>';
+      }
+
+      const resolvedAnchor =
+        anchorBtn && anchorBtn.isConnected
+          ? anchorBtn
+          : document.querySelector('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]');
+      if (resolvedAnchor) {
+        const rect = resolvedAnchor.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const topPx = Math.round(rect.bottom + 6);
+          const popWidth = popover.offsetWidth || 300;
+          const maxRight = Math.max(8, window.innerWidth - popWidth - 8);
+          const rightPx = Math.max(8, Math.min(maxRight, Math.round(window.innerWidth - rect.right)));
+          popover.style.top = topPx + 'px';
+          popover.style.right = rightPx + 'px';
+        }
+        resolvedAnchor.setAttribute('aria-expanded', 'true');
+      }
+      popover.setAttribute('data-visible', 'true');
+    }
+
+    function createMicLivePill() {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('data-testid', MIC_LIVE_PILL_TEST_ID);
+      btn.setAttribute('data-mic-state', 'live');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.className =
+        'inline-flex items-center gap-1.5 pl-2 pr-1 h-7 rounded-md transition-colors text-[12px] whitespace-nowrap cursor-pointer select-none outline-none shrink-0';
+      btn.style.webkitAppRegion = 'no-drag';
+      btn.innerHTML =
+        '<span class="agy-mic-dot" aria-hidden="true"></span>' +
+        '<span class="agy-mic-label leading-none">Mic Live</span>' +
+        '<span role="button" tabindex="-1" class="agy-mic-stop" data-action="stop-voice" title="End voice session" aria-label="End voice session">\u00d7</span>';
+
+      btn.addEventListener('mouseenter', () => {
+        if (micLivePopoverHoverTimer) {
+          clearTimeout(micLivePopoverHoverTimer);
+          micLivePopoverHoverTimer = null;
+        }
+        renderMicLivePopover(btn);
+      });
+      btn.addEventListener('mouseleave', () => {
+        if (!micLivePopoverPinnedOpen) {
+          scheduleHideMicLivePopover();
+        }
+      });
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const stopEl =
+          e.target && typeof e.target.closest === 'function'
+            ? e.target.closest('[data-action="stop-voice"]')
+            : null;
+        if (stopEl) {
+          stopVoiceSession();
+        } else {
+          toggleVoiceMute();
+        }
+      });
+
+      return btn;
+    }
+
+    function updateMicLivePillUI() {
+      const info = inspectVoiceSessionState();
+      if (!info.active) {
+        const stalePills = document.querySelectorAll('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]');
+        for (let i = 0; i < stalePills.length; i++) {
+          stalePills[i].remove();
+        }
+        hideMicLivePopover();
+        lastMicLiveSignature = '';
+        const host = resolveTopBarPillHost();
+        if (host && host.mode === 'menubar') {
+          syncMenuBarPillMargins(host.container);
         }
         return;
       }
 
-      // Fallback when no pane-titlebar-toolbar is mounted in the DOM
-      const rightCluster = document.querySelector('.agy-shell > div.flex-1 > div.absolute.right-0.z-50 > div');
-      if (rightCluster) {
-        let didMountOrMove = false;
-        let pill =
-          rightCluster.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]') ||
-          document.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
-        if (!pill) {
-          pill = createUsageLimitPill();
-          didMountOrMove = true;
-        }
-        if (pill.style.marginLeft) {
-          pill.style.marginLeft = '';
-        }
-        if (pill.style.marginRight) {
-          pill.style.marginRight = '';
-        }
-        if (pill.parentElement !== rightCluster || rightCluster.firstElementChild !== pill) {
-          rightCluster.insertBefore(pill, rightCluster.firstChild);
-          didMountOrMove = true;
-        }
-        const allPills = document.querySelectorAll('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
-        for (let i = 0; i < allPills.length; i++) {
-          if (allPills[i] !== pill) {
-            allPills[i].remove();
+      const pills = document.querySelectorAll('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]');
+      if (pills.length === 0) return;
+
+      const micState = info.isMuted ? 'muted' : 'live';
+      const labelText = info.isMuted ? 'Muted' : 'Mic Live';
+      const sig = micState + '|' + (info.ownerCascadeId || '') + '|' + info.ownerTitle + '|' + (info.isCrossThread ? '1' : '0');
+      const ariaLabel = info.isMuted
+        ? 'Mic muted in ' + info.ownerTitle + ' - click or Alt+M to unmute'
+        : 'Mic live in ' + info.ownerTitle + ' - click or Alt+M to mute';
+
+      if (sig !== lastMicLiveSignature || pills[0].getAttribute('data-mic-state') !== micState) {
+        lastMicLiveSignature = sig;
+        for (let i = 0; i < pills.length; i++) {
+          const pill = pills[i];
+          pill.setAttribute('data-mic-state', micState);
+          pill.setAttribute('aria-label', ariaLabel);
+          pill.title = ariaLabel;
+          const labelEl = pill.querySelector('.agy-mic-label');
+          if (labelEl) {
+            labelEl.textContent = labelText;
           }
         }
-        if (!quotaGroupsCache && !quotaFetchInFlight) {
-          fetchQuotaGroups(false);
-        }
-        if (shouldRefreshUsagePillUI(pill, didMountOrMove)) {
-          updateUsageLimitPillUI();
-        }
+      }
+
+      const openPopover = document.getElementById(MIC_LIVE_POPOVER_ID);
+      if (openPopover && openPopover.getAttribute('data-visible') === 'true') {
+        renderMicLivePopover(pills[0], info);
       }
     }
 
-    // Close pinned popover when clicking outside
+    /**
+     * Mounts the conditional top-bar Mic Live guard pill strictly when a Voice Mode session is active,
+     * placed leftmost before `activeThreadsPill` and `usageLimitPill`. Removes itself immediately
+     * when the voice session ends.
+     */
+    function mountMicLivePill() {
+      const info = inspectVoiceSessionState();
+      if (!info.active) {
+        const stalePills = document.querySelectorAll('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]');
+        for (let i = 0; i < stalePills.length; i++) {
+          stalePills[i].remove();
+        }
+        hideMicLivePopover();
+        lastMicLiveSignature = '';
+        const host = resolveTopBarPillHost();
+        if (host && host.mode === 'menubar') {
+          syncMenuBarPillMargins(host.container);
+        }
+        return;
+      }
+
+      const host = resolveTopBarPillHost();
+      if (!host || !host.container) return;
+
+      const { mode, container } = host;
+      let pill =
+        container.querySelector('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]') ||
+        document.querySelector('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]');
+      if (!pill) {
+        pill = createMicLivePill();
+      }
+
+      if (mode === 'menubar') {
+        const nextAnchor =
+          container.querySelector('button[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]') ||
+          container.querySelector('button[data-testid="' + USAGE_PILL_TEST_ID + '"]');
+        if (nextAnchor && nextAnchor.parentElement === container) {
+          if (pill.parentElement !== container || pill.nextElementSibling !== nextAnchor) {
+            container.insertBefore(pill, nextAnchor);
+          }
+        } else if (pill.parentElement !== container || container.lastElementChild !== pill) {
+          container.appendChild(pill);
+        }
+        syncMenuBarPillMargins(container);
+      } else {
+        if (pill.style.marginLeft) pill.style.marginLeft = '';
+        if (pill.style.marginRight) pill.style.marginRight = '';
+        if (pill.parentElement !== container || container.firstElementChild !== pill) {
+          container.insertBefore(pill, container.firstChild);
+        }
+      }
+
+      const allPills = document.querySelectorAll('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]');
+      for (let i = 0; i < allPills.length; i++) {
+        if (allPills[i] !== pill) {
+          allPills[i].remove();
+        }
+      }
+
+      updateMicLivePillUI();
+    }
+
+    // Close pinned popovers when clicking outside or pressing Escape
     if (hasFeature('usageLimitPill')) {
       document.addEventListener('pointerdown', (e) => {
         if (!popoverPinnedOpen) return;
@@ -2441,11 +4031,115 @@
         if (pill || (popover && popover.contains(e.target))) {
           return;
         }
-        popoverPinnedOpen = false;
-        if (popover) {
-          popover.setAttribute('data-visible', 'false');
+        hideUsageLimitPopover();
+      });
+    }
+    if (hasFeature('activeThreadsIndicator')) {
+      document.addEventListener('pointerdown', (e) => {
+        if (!activeThreadsPopoverPinnedOpen) return;
+        const popover = document.getElementById(ACTIVE_THREADS_POPOVER_ID);
+        const pill =
+          e.target && e.target.closest
+            ? e.target.closest('[data-testid="' + ACTIVE_THREADS_PILL_TEST_ID + '"]')
+            : null;
+        if (pill || (popover && popover.contains(e.target))) {
+          return;
+        }
+        hideActiveThreadsPopover();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          const popover = document.getElementById(ACTIVE_THREADS_POPOVER_ID);
+          if (popover && popover.getAttribute('data-visible') === 'true') {
+            hideActiveThreadsPopover();
+          }
         }
       });
+    }
+    if (hasFeature('micLiveGuard')) {
+      document.addEventListener('pointerdown', (e) => {
+        if (!micLivePopoverPinnedOpen) return;
+        const popover = document.getElementById(MIC_LIVE_POPOVER_ID);
+        const pill =
+          e.target && e.target.closest
+            ? e.target.closest('[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]')
+            : null;
+        if (pill || (popover && popover.contains(e.target))) {
+          return;
+        }
+        hideMicLivePopover();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          const popover = document.getElementById(MIC_LIVE_POPOVER_ID);
+          if (popover && popover.getAttribute('data-visible') === 'true') {
+            hideMicLivePopover();
+          }
+        }
+      });
+      // `Alt+M` toggles Voice Mode mute without colliding with `Ctrl+Alt+M` sidebar collapse.
+      window.addEventListener(
+        'keydown',
+        (e) => {
+          if (
+            e.altKey &&
+            !e.ctrlKey &&
+            !e.metaKey &&
+            !e.shiftKey &&
+            (e.code === 'KeyM' || String(e.key || '').toLowerCase() === 'm')
+          ) {
+            if (toggleVoiceMute()) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }
+        },
+        true
+      );
+    }
+    if (hasFeature('recentThreadsInPopover')) {
+      // `Alt+Q` jumps straight back to the previous conversation (or top unread/recent thread).
+      window.addEventListener(
+        'keydown',
+        (e) => {
+          if (
+            e.altKey &&
+            !e.ctrlKey &&
+            !e.metaKey &&
+            !e.shiftKey &&
+            (e.code === 'KeyQ' || String(e.key || '').toLowerCase() === 'q')
+          ) {
+            ensureCoreContexts();
+            trackVisitedConversation();
+            const state =
+              cachedReduxStore && typeof cachedReduxStore.getState === 'function'
+                ? cachedReduxStore.getState()
+                : null;
+            const currentId =
+              state && state.conversation && state.conversation.convoState && state.conversation.convoState.type === 'active'
+                ? state.conversation.convoState.cascadeId
+                : null;
+            let targetId =
+              previousCascadeId && previousCascadeId !== currentId ? previousCascadeId : null;
+            if (!targetId) {
+              const recent = collectRecentAndUnreadThreads(
+                currentId ? new Set([currentId]) : new Set(),
+                1
+              );
+              if (recent.length > 0) {
+                targetId = recent[0].cascadeId;
+              }
+            }
+            if (targetId) {
+              e.preventDefault();
+              e.stopPropagation();
+              hideActiveThreadsPopover();
+              navigateToConversation(targetId);
+            }
+          }
+        },
+        true
+      );
     }
 
     /**
@@ -3112,7 +4806,53 @@
      * or `projectsConversationOrder` (`projectsSortBy === "custom"`) drop them down.
      */
     let hasSeededInitialConversationSnapshot = false;
-    let pendingOrderSyncScheduled = false;
+
+    /**
+     * Subscribes once to Antigravity's Redux store so both `activeThreadsIndicator` and
+     * `keepFinishedAtTop` react immediately to conversation status transitions, even when
+     * `keepFinishedAtTop` is disabled.
+     */
+    function ensureReduxStoreSubscribed() {
+      if (
+        !hasFeature('keepFinishedAtTop') &&
+        !hasFeature('activeThreadsIndicator') &&
+        !hasFeature('recentThreadsInPopover') &&
+        !hasFeature('accurateThreadModelSync') &&
+        !hasFeature('micLiveGuard')
+      ) {
+        return;
+      }
+      if (!cachedReduxStore || typeof cachedReduxStore.subscribe !== 'function' || reduxStoreSubscribed) {
+        return;
+      }
+      reduxStoreSubscribed = true;
+      try {
+        cachedReduxStore.subscribe(() => {
+          if (pendingReduxSyncScheduled) return;
+          pendingReduxSyncScheduled = true;
+          queueMicrotask(() => {
+            pendingReduxSyncScheduled = false;
+            if (hasFeature('recentThreadsInPopover')) {
+              try { trackVisitedConversation(); } catch {}
+            }
+            if (hasFeature('keepFinishedAtTop') && !isSyncingConversationOrder) {
+              try { syncFinishedConversationsToTop(); } catch {}
+            }
+            if (hasFeature('accurateThreadModelSync')) {
+              try { syncAccurateThreadModels(); } catch {}
+            }
+            if (hasFeature('activeThreadsIndicator')) {
+              try { updateActiveThreadsPillUI(); } catch {}
+            }
+            if (hasFeature('micLiveGuard')) {
+              try { updateMicLivePillUI(); } catch {}
+            }
+          });
+        });
+      } catch {
+        reduxStoreSubscribed = false;
+      }
+    }
 
     function syncFinishedConversationsToTop() {
       if (isSyncingConversationOrder) {
@@ -3127,19 +4867,7 @@
         return;
       }
 
-      if (!reduxStoreSubscribed && typeof cachedReduxStore.subscribe === 'function') {
-        reduxStoreSubscribed = true;
-        try {
-          cachedReduxStore.subscribe(() => {
-            if (pendingOrderSyncScheduled || isSyncingConversationOrder) return;
-            pendingOrderSyncScheduled = true;
-            queueMicrotask(() => {
-              pendingOrderSyncScheduled = false;
-              syncFinishedConversationsToTop();
-            });
-          });
-        } catch {}
-      }
+      ensureReduxStoreSubscribed();
 
       const state = cachedReduxStore.getState();
       const ts = state && state.trajectorySummaries;
@@ -3882,6 +5610,701 @@
     let lastTrajObserveSize = -1;
 
     /**
+     * Checks whether a model config ID represents an Orchestrator / Coordinator wrapper
+     * (matching Antigravity 2.43.1 `tX`).
+     */
+    function isOrchestratorModelId(modelId) {
+      return (
+        typeof modelId === 'string' &&
+        (modelId === 'gemini-pro-coordinator' ||
+          modelId === 'gemini-pro-orchestrator' ||
+          modelId.indexOf('gemini-pro-orchestrator-') === 0)
+      );
+    }
+
+    /**
+     * Gathers model config arrays from the remote location catalog (when `scope` is set)
+     * plus the global and remote-override `userStatus` catalogs, deduped by reference.
+     */
+    function collectModelConfigPools(state, scope) {
+      const scopeConfigs = [];
+      const allConfigs = [];
+      const seenAll = new Set();
+      const pushUnique = (target, list, dedupSet) => {
+        if (!Array.isArray(list)) return;
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          if (!item || typeof item !== 'object') continue;
+          if (dedupSet) {
+            if (dedupSet.has(item)) continue;
+            dedupSet.add(item);
+          }
+          target.push(item);
+        }
+      };
+
+      const locList =
+        scope && state && state.locationModelConfigs && state.locationModelConfigs.byLocation && state.locationModelConfigs.byLocation[scope]
+          ? state.locationModelConfigs.byLocation[scope].clientModelConfigs
+          : null;
+      const globalList =
+        state && state.userStatus && state.userStatus.cascadeModelConfigData
+          ? state.userStatus.cascadeModelConfigData.clientModelConfigs
+          : null;
+      const remoteOverrideList =
+        state && state.userStatus && state.userStatus.remoteCascadeModelConfigOverride
+          ? state.userStatus.remoteCascadeModelConfigOverride.clientModelConfigs
+          : null;
+
+      pushUnique(scopeConfigs, locList, null);
+      pushUnique(allConfigs, locList, seenAll);
+      pushUnique(allConfigs, globalList, seenAll);
+      pushUnique(allConfigs, remoteOverrideList, seenAll);
+      return { scopeConfigs, allConfigs };
+    }
+
+    function findModelConfigEntry(configs, modelVal, reqChoice, modelName) {
+      if (!Array.isArray(configs) || configs.length === 0) return null;
+      for (let i = 0; i < configs.length; i++) {
+        const cfg = configs[i];
+        const moa = cfg && cfg.modelOrAlias;
+        const choice = moa && moa.choice;
+        if (modelVal !== undefined && modelVal !== 0) {
+          if (choice && choice.case === 'model' && choice.value === modelVal) return cfg;
+        } else if (reqChoice && reqChoice.value !== undefined) {
+          if (choice && choice.case === reqChoice.case && choice.value === reqChoice.value) return cfg;
+        } else if (modelName && cfg.modelId === modelName) {
+          return cfg;
+        }
+      }
+      return null;
+    }
+
+    function compactModelDisplayLabel(label) {
+      if (!label) return '';
+      let s = String(label).trim();
+      s = s.replace(/^Gemini\s+4\s+/i, '');
+      s = s.replace(/^Gemini\s+/i, '');
+      s = s.replace(/\s*\(thinking\)\s*/gi, ' ');
+      s = s.replace(/\s*\(([^)]+)\)\s*/g, ' $1 ');
+      s = s.replace(/\s+/g, ' ').trim();
+      return s;
+    }
+
+    function normalizeModelCompareTokens(str) {
+      if (!str) return [];
+      let s = String(str).toLowerCase();
+      s = s.replace(/\bextra\s+high\b/g, 'extra');
+      s = s.replace(/\bxhigh\b/g, 'extra');
+      s = s.replace(/[^a-z0-9]+/g, ' ');
+      const raw = s.trim().split(/\s+/);
+      const ignored = new Set(['gemini', '4', 'thinking', 'default', 'ran', 'orchestrator']);
+      const out = [];
+      for (let i = 0; i < raw.length; i++) {
+        const tok = raw[i];
+        if (!tok || ignored.has(tok)) continue;
+        out.push(tok);
+      }
+      return out;
+    }
+
+    const MODEL_EFFORT_SUFFIX_RE = /-(none|low|medium|high|xhigh|max)(?:-effort)?$/;
+
+    function getOrchestratorRoleSets(state, scope) {
+      const locRoles =
+        scope &&
+        state &&
+        state.locationModelConfigs &&
+        state.locationModelConfigs.byLocation &&
+        state.locationModelConfigs.byLocation[scope]
+          ? state.locationModelConfigs.byLocation[scope].orchestratorModelRoles
+          : null;
+      const globalRoles =
+        state && state.userStatus && state.userStatus.cascadeModelConfigData
+          ? state.userStatus.cascadeModelConfigData.orchestratorModelRoles
+          : null;
+      const roles =
+        locRoles && (Array.isArray(locRoles.orchestrators) || Array.isArray(locRoles.executors))
+          ? locRoles
+          : globalRoles;
+      const orchestrators = new Set();
+      const executors = new Set();
+      if (roles && Array.isArray(roles.orchestrators)) {
+        for (let i = 0; i < roles.orchestrators.length; i++) {
+          if (typeof roles.orchestrators[i] === 'string') orchestrators.add(roles.orchestrators[i]);
+        }
+      }
+      if (roles && Array.isArray(roles.executors)) {
+        for (let i = 0; i < roles.executors.length; i++) {
+          if (typeof roles.executors[i] === 'string') executors.add(roles.executors[i]);
+        }
+      }
+      return { orchestrators, executors };
+    }
+
+    function getModelRoleClassification(cfg, roleSets) {
+      if (!cfg) return { isPlanner: false, isExecutorOnly: false };
+      if (isOrchestratorModelId(cfg.modelId)) {
+        return { isPlanner: false, isExecutorOnly: false };
+      }
+      if (roleSets && (roleSets.orchestrators.size > 0 || roleSets.executors.size > 0)) {
+        const baseId = typeof cfg.modelId === 'string' ? cfg.modelId.replace(MODEL_EFFORT_SUFFIX_RE, '') : '';
+        const isPlanner = Boolean(baseId && roleSets.orchestrators.has(baseId));
+        const isExecutorOnly = Boolean(baseId && roleSets.executors.has(baseId) && !isPlanner);
+        return { isPlanner, isExecutorOnly };
+      }
+      const text = ((cfg.modelId || '') + ' ' + (cfg.label || '')).toLowerCase();
+      const isExecutorOnly =
+        /\b(helium|hydrogen|flash)\b/.test(text) && !/\b(neon|carbon|pro|opus|sonnet)\b/.test(text);
+      return { isPlanner: !isExecutorOnly, isExecutorOnly };
+    }
+
+    /**
+     * Reads the ground-truth last executed model and Orchestrator planner/executor metadata
+     * for `conversationId` straight from `trajectorySlice.generatorMetadatasInSlice`.
+     *
+     * Antigravity 2.43.1's `hYd` ignores `plannerConfig.planExecuteConfig.executionModel` and
+     * `Wbe` never dispatches `orchestratorModelPicked`, so remote Orchestrator threads can show
+     * the local computer's default model/effort instead of what the remote machine actually ran.
+     */
+    function extractObservedModelForConvo(conversationId) {
+      if (!conversationId || !cachedTrajectoriesContext) return null;
+      let agentState = null;
+      if (typeof cachedTrajectoriesContext.peek === 'function') {
+        try {
+          const prov = cachedTrajectoriesContext.peek(conversationId);
+          if (prov && typeof prov.getState === 'function') {
+            agentState = prov.getState();
+          }
+        } catch {}
+      }
+      if (!agentState && typeof cachedTrajectoriesContext.getAgentStates === 'function') {
+        try {
+          const map = cachedTrajectoriesContext.getAgentStates();
+          const entry = map && typeof map.get === 'function' ? map.get(conversationId) : null;
+          if (entry && entry.provider && typeof entry.provider.getState === 'function') {
+            agentState = entry.provider.getState();
+          }
+        } catch {}
+      }
+
+      const slice = agentState && agentState.trajectorySlice;
+      const genList = slice && Array.isArray(slice.generatorMetadatasInSlice) ? slice.generatorMetadatasInSlice : null;
+      if (!genList || genList.length === 0) return null;
+
+      let genMeta = genList[genList.length - 1];
+      for (let i = genList.length - 1; i >= 0; i--) {
+        const gItem = genList[i];
+        const pc = gItem && gItem.plannerConfig;
+        const chatVal = gItem && gItem.metadata && gItem.metadata.case === 'chatModel' && gItem.metadata.value
+          ? gItem.metadata.value.model
+          : undefined;
+        if (
+          (pc && pc.planModel !== undefined && pc.planModel !== 0) ||
+          (pc && pc.requestedModel !== undefined) ||
+          (pc && pc.modelName) ||
+          (pc && pc.customModelInfoOverride) ||
+          (chatVal !== undefined && chatVal !== 0)
+        ) {
+          genMeta = gItem;
+          break;
+        }
+      }
+      if (!genMeta) return null;
+
+      const pc = genMeta.plannerConfig || {};
+      let execModelVal =
+        pc.planExecuteConfig && pc.planExecuteConfig.executionModel ? pc.planExecuteConfig.executionModel : 0;
+      const execId = genMeta.executionId || '';
+      if (!execModelVal && execId) {
+        for (let i = genList.length - 1; i >= 0; i--) {
+          const gItem = genList[i];
+          if (!gItem || gItem.executionId !== execId) continue;
+          const itemExec =
+            gItem.plannerConfig &&
+            gItem.plannerConfig.planExecuteConfig &&
+            gItem.plannerConfig.planExecuteConfig.executionModel;
+          if (itemExec && itemExec !== 0) {
+            execModelVal = itemExec;
+            break;
+          }
+        }
+      }
+
+      let executionStartStep;
+      if (execId) {
+        for (let i = 0; i < genList.length; i++) {
+          const gItem = genList[i];
+          if (gItem && gItem.executionId === execId && Array.isArray(gItem.stepIndices) && gItem.stepIndices.length > 0) {
+            executionStartStep = gItem.stepIndices[0];
+            break;
+          }
+        }
+      } else if (Array.isArray(genMeta.stepIndices) && genMeta.stepIndices.length > 0) {
+        executionStartStep = genMeta.stepIndices[0];
+      }
+
+      const state = cachedReduxStore && typeof cachedReduxStore.getState === 'function'
+        ? cachedReduxStore.getState()
+        : null;
+      const ts = state && state.trajectorySummaries;
+      const summary =
+        (ts && ts.summaries && ts.summaries[conversationId]) ||
+        (ts && ts.externalSummaries && ts.externalSummaries[conversationId]) ||
+        null;
+      const ms = state && state.modelSelection;
+      const scope =
+        extractRcLocationId(conversationId) ||
+        (ms && ms.byConversation && ms.byConversation[conversationId] && ms.byConversation[conversationId].scope) ||
+        undefined;
+
+      const { scopeConfigs, allConfigs } = collectModelConfigPools(state, scope);
+      const roleSets = getOrchestratorRoleSets(state, scope);
+      const lookupCfg = (modelVal, rChoice, mName) =>
+        findModelConfigEntry(scopeConfigs, modelVal, rChoice, mName) ||
+        findModelConfigEntry(allConfigs, modelVal, rChoice, mName);
+
+      const chatModelVal =
+        genMeta.metadata && genMeta.metadata.case === 'chatModel' && genMeta.metadata.value && genMeta.metadata.value.model
+          ? genMeta.metadata.value.model
+          : undefined;
+      let planModelVal = pc.planModel !== undefined && pc.planModel !== 0 ? pc.planModel : chatModelVal;
+      const reqChoice = pc.requestedModel && pc.requestedModel.choice ? pc.requestedModel.choice : null;
+
+      let planCfg = lookupCfg(planModelVal, reqChoice, pc.modelName);
+      let execCfg = execModelVal ? lookupCfg(execModelVal, null, null) : null;
+
+      const isOrchestrator = Boolean(
+        (execModelVal && execModelVal !== 0) ||
+          (summary && summary.annotations && summary.annotations.planExecute === true) ||
+          (planCfg && isOrchestratorModelId(planCfg.modelId))
+      );
+
+      // In Orchestrator turns the newest generatorMetadata (`startIndex: -1`) often comes from
+      // the executor phase (e.g. Gemini Helium High), NOT the planner (e.g. Gemini Neon Medium/High).
+      // Move executor-only models into `execModelVal` and scan backwards for the actual planner.
+      if (isOrchestrator) {
+        const planRole = planCfg ? getModelRoleClassification(planCfg, roleSets) : null;
+        if (planRole && planRole.isExecutorOnly) {
+          if (!execModelVal) {
+            execModelVal = planModelVal;
+            execCfg = planCfg;
+          }
+          planModelVal = undefined;
+          planCfg = null;
+        }
+
+        if (!planCfg || isOrchestratorModelId(planCfg.modelId)) {
+          // 1. Scan generatorMetadatasInSlice backwards for a planner entry.
+          for (let i = genList.length - 1; i >= 0; i--) {
+            const gItem = genList[i];
+            const gpc = gItem && gItem.plannerConfig;
+            const gChat =
+              gItem && gItem.metadata && gItem.metadata.case === 'chatModel' && gItem.metadata.value
+                ? gItem.metadata.value.model
+                : undefined;
+            const gVal = gpc && gpc.planModel !== undefined && gpc.planModel !== 0 ? gpc.planModel : gChat;
+            if (!gVal || gVal === 0) continue;
+            const gCfg = lookupCfg(gVal, null, gpc && gpc.modelName);
+            const gRole = gCfg ? getModelRoleClassification(gCfg, roleSets) : null;
+            if (gRole && gRole.isPlanner) {
+              planModelVal = gVal;
+              planCfg = gCfg;
+              break;
+            }
+            if (!execModelVal && gRole && gRole.isExecutorOnly) {
+              execModelVal = gVal;
+              execCfg = gCfg;
+            }
+          }
+        }
+
+        if (!planCfg || isOrchestratorModelId(planCfg.modelId)) {
+          // 2. Scan recent stepsInSlice (last ~50 steps) backwards by step.metadata.generatorModel,
+          // stopping after passing 2 userInput boundaries so we stay on the recent turn.
+          const steps = slice && Array.isArray(slice.stepsInSlice) ? slice.stepsInSlice : null;
+          if (steps && steps.length > 0) {
+            let userInputsPassed = 0;
+            for (let i = steps.length - 1; i >= 0; i--) {
+              const st = steps[i];
+              if (!st) continue;
+              if (st.step && st.step.case === 'userInput') {
+                userInputsPassed++;
+                if (userInputsPassed >= 2) break;
+                continue;
+              }
+              const stepModelVal = st.metadata && st.metadata.generatorModel;
+              if (!stepModelVal || stepModelVal === 0) continue;
+              const sCfg = lookupCfg(stepModelVal, null, null);
+              if (!sCfg) continue;
+              const sRole = getModelRoleClassification(sCfg, roleSets);
+              if (sRole.isPlanner) {
+                planModelVal = stepModelVal;
+                planCfg = sCfg;
+                break;
+              }
+              if (!execModelVal && sRole.isExecutorOnly) {
+                execModelVal = stepModelVal;
+                execCfg = sCfg;
+              }
+            }
+          }
+        }
+
+        // If we still only saw the Orchestrator placeholder (e.g. >50 steps deep into execution),
+        // never fabricate an executor model as the planner.
+        if (planCfg && isOrchestratorModelId(planCfg.modelId)) {
+          planModelVal = undefined;
+          planCfg = null;
+        }
+      }
+
+      const customOv = pc.customModelInfoOverride;
+      const planModelLabel = isOrchestrator
+        ? (planCfg && planCfg.label) || ''
+        : (planCfg && planCfg.label) ||
+          (customOv && (customOv.displayName || customOv.chatModelName)) ||
+          pc.modelName ||
+          (planModelVal ? 'Model #' + planModelVal : '');
+      const executionModelLabel =
+        (execCfg && execCfg.label) || (execModelVal ? 'Model #' + execModelVal : '');
+
+      if (!isOrchestrator && !planModelLabel) return null;
+
+      const planIsOrchPlaceholder = Boolean(planCfg && isOrchestratorModelId(planCfg.modelId));
+      const shortLabel = isOrchestrator
+        ? planModelLabel && !planIsOrchPlaceholder
+          ? 'Orchestrator \u00b7 ' + compactModelDisplayLabel(planModelLabel)
+          : 'Orchestrator'
+        : compactModelDisplayLabel(planModelLabel);
+
+      let detailTooltip = planModelLabel;
+      if (isOrchestrator) {
+        if (planModelLabel && !planIsOrchPlaceholder) {
+          detailTooltip =
+            'Orchestrator (Planner: ' +
+            planModelLabel +
+            (executionModelLabel ? ', Executor: ' + executionModelLabel : '') +
+            ')';
+        } else {
+          detailTooltip =
+            'Orchestrator' + (executionModelLabel ? ' (Executor: ' + executionModelLabel + ')' : '');
+        }
+      }
+
+      const turnKey = String(
+        execId || slice.totalGeneratorMetadataLength || genList.length
+      );
+      const result = {
+        isOrchestrator,
+        planModelValue: planModelVal || 0,
+        planModelLabel,
+        planIsOrchPlaceholder,
+        executionModelValue: execModelVal || 0,
+        executionModelLabel,
+        shortLabel,
+        detailTooltip,
+        turnKey,
+        executionStartStep
+      };
+      observedThreadModelByConvo.set(conversationId, result);
+      return result;
+    }
+
+    /**
+     * Dispatches `modelSelection/trajectoryModelObserved` and (for Orchestrator threads)
+     * `modelSelection/orchestratorModelPicked` so Antigravity's native bottom-bar model selector
+     * reflects the remote/local turn's true model and planner instead of falling back to defaults.
+     * Never overrides an explicit pending manual pick (`trajectorySync[id].pick`).
+     */
+    function syncReduxModelSelectionForConvo(conversationId, observed) {
+      if (!conversationId || !observed) return;
+      if (
+        !cachedReduxStore ||
+        typeof cachedReduxStore.getState !== 'function' ||
+        typeof cachedReduxStore.dispatch !== 'function'
+      ) {
+        return;
+      }
+      const state = cachedReduxStore.getState();
+      const ms = state && state.modelSelection;
+      if (!ms) return;
+      if (ms.trajectorySync && ms.trajectorySync[conversationId] && ms.trajectorySync[conversationId].pick) {
+        return;
+      }
+
+      const scope =
+        extractRcLocationId(conversationId) ||
+        (ms.byConversation && ms.byConversation[conversationId] && ms.byConversation[conversationId].scope) ||
+        undefined;
+      const syncKey =
+        observed.turnKey +
+        '|' +
+        (observed.isOrchestrator ? 'orch' : 'std') +
+        '|' +
+        (observed.planModelValue || '') +
+        '|' +
+        (scope || 'local');
+      if (lastSyncedModelTurnByConvo.get(conversationId) === syncKey) return;
+
+      const { scopeConfigs, allConfigs } = collectModelConfigPools(state, scope);
+      const targetCatalog = scope ? scopeConfigs : allConfigs;
+      if (targetCatalog.length === 0) return;
+
+      if (observed.isOrchestrator) {
+        let orchCfg = null;
+        for (let i = 0; i < targetCatalog.length; i++) {
+          const c = targetCatalog[i];
+          if (c && isOrchestratorModelId(c.modelId) && !c.disabled) {
+            orchCfg = c;
+            break;
+          }
+        }
+        if (!orchCfg) {
+          for (let i = 0; i < targetCatalog.length; i++) {
+            const c = targetCatalog[i];
+            if (c && isOrchestratorModelId(c.modelId)) {
+              orchCfg = c;
+              break;
+            }
+          }
+        }
+
+        const orchVal =
+          orchCfg && orchCfg.modelOrAlias && orchCfg.modelOrAlias.choice && orchCfg.modelOrAlias.choice.case === 'model'
+            ? orchCfg.modelOrAlias.choice.value
+            : 0;
+        if (orchCfg && orchVal) {
+          const curModel =
+            ms.byConversation && ms.byConversation[conversationId] ? ms.byConversation[conversationId].model : undefined;
+          if (curModel !== orchVal) {
+            try {
+              cachedReduxStore.dispatch({
+                type: 'modelSelection/trajectoryModelObserved',
+                payload: {
+                  conversationId,
+                  turnKey: observed.turnKey,
+                  label: orchCfg.label,
+                  model: orchVal,
+                  ...(observed.executionStartStep !== undefined ? { executionStartStep: observed.executionStartStep } : {}),
+                  queuedMessageIds: [],
+                  ...(scope ? { scope } : {}),
+                  scopeResolved: true
+                }
+              });
+            } catch {}
+          }
+        }
+
+        if (observed.planModelValue && (!orchVal || observed.planModelValue !== orchVal)) {
+          const curOrch =
+            ms.orchestratorByConversation ? ms.orchestratorByConversation[conversationId] : undefined;
+          if (curOrch !== observed.planModelValue) {
+            try {
+              cachedReduxStore.dispatch({
+                type: 'modelSelection/orchestratorModelPicked',
+                payload: {
+                  conversationId,
+                  model: observed.planModelValue
+                }
+              });
+            } catch {}
+          }
+        }
+        lastSyncedModelTurnByConvo.set(conversationId, syncKey);
+        return;
+      }
+
+      if (observed.planModelValue) {
+        const stdCfg = findModelConfigEntry(targetCatalog, observed.planModelValue, null, null);
+        if (stdCfg) {
+          const curModel =
+            ms.byConversation && ms.byConversation[conversationId] ? ms.byConversation[conversationId].model : undefined;
+          if (curModel !== observed.planModelValue) {
+            try {
+              cachedReduxStore.dispatch({
+                type: 'modelSelection/trajectoryModelObserved',
+                payload: {
+                  conversationId,
+                  turnKey: observed.turnKey,
+                  label: stdCfg.label,
+                  model: observed.planModelValue,
+                  ...(observed.executionStartStep !== undefined ? { executionStartStep: observed.executionStartStep } : {}),
+                  queuedMessageIds: [],
+                  ...(scope ? { scope } : {}),
+                  scopeResolved: true
+                }
+              });
+            } catch {}
+          }
+          lastSyncedModelTurnByConvo.set(conversationId, syncKey);
+        }
+      }
+    }
+
+    function doesSelectorMatchObserved(triggerEl, observed) {
+      if (!triggerEl || !observed) return false;
+      const rawSel = (
+        (triggerEl.getAttribute('data-model-label') || '') +
+        ' ' +
+        (triggerEl.textContent || '')
+      ).trim();
+      const selHasOrch = /\borchestrator\b/i.test(rawSel);
+      const selTokens = normalizeModelCompareTokens(rawSel);
+      const selTokenSet = new Set(selTokens);
+
+      if (observed.isOrchestrator) {
+        if (!selHasOrch) return false;
+        if (!observed.planModelLabel || observed.planIsOrchPlaceholder) return true;
+        const planTokens = normalizeModelCompareTokens(observed.planModelLabel);
+        for (let i = 0; i < planTokens.length; i++) {
+          if (!selTokenSet.has(planTokens[i])) return false;
+        }
+        return true;
+      }
+
+      if (selHasOrch) return false;
+      const planTokens = normalizeModelCompareTokens(observed.planModelLabel);
+      const planTokenSet = new Set(planTokens);
+      for (let i = 0; i < planTokens.length; i++) {
+        if (!selTokenSet.has(planTokens[i])) return false;
+      }
+      const effortTokens = ['low', 'medium', 'high', 'extra', 'max'];
+      for (let i = 0; i < effortTokens.length; i++) {
+        const ef = effortTokens[i];
+        if (selTokenSet.has(ef) && !planTokenSet.has(ef)) return false;
+      }
+      return true;
+    }
+
+    function upsertActualModelBadge(triggerEl, existingBadge, stateName, text, title) {
+      if (!triggerEl || !triggerEl.parentElement) return;
+      // Antigravity wraps `model-selector-trigger` inside a block `<div class="min-w-0">`
+      // inside the horizontal composer flex row. Insert after that wrapper so the badge
+      // sits inline beside the dropdown instead of wrapping underneath it.
+      let anchor = triggerEl;
+      const parent = triggerEl.parentElement;
+      if (parent && parent.parentElement && parent.tagName === 'DIV') {
+        let pDisp = '';
+        try { pDisp = getComputedStyle(parent).display || ''; } catch {}
+        if (pDisp !== 'flex' && pDisp !== 'inline-flex') {
+          anchor = parent;
+        }
+      }
+      const host = anchor.parentElement;
+      if (!host) return;
+      let badge = existingBadge;
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.setAttribute('data-testid', ACTUAL_MODEL_BADGE_TEST_ID);
+      }
+      if (badge.getAttribute('data-state') !== stateName) {
+        badge.setAttribute('data-state', stateName);
+      }
+      if (badge.textContent !== text) {
+        badge.textContent = text;
+      }
+      if (badge.title !== title) {
+        badge.title = title;
+      }
+      if (badge.parentElement !== host || anchor.nextElementSibling !== badge) {
+        host.insertBefore(badge, anchor.nextSibling);
+      }
+    }
+
+    /**
+     * Synchronizes Redux model selection and mounts a verified/mismatch/syncing chip beside
+     * `[data-testid="model-selector-trigger"]` so remote/cloud Orchestrator threads never silently
+     * display a local PC default model.
+     */
+    function syncAccurateThreadModels() {
+      ensureCoreContexts();
+      if (cachedTrajectoriesContext) {
+        observeTrajectoryStateUpdates(cachedTrajectoriesContext);
+      }
+      const footers = queryPrimaryComposerFooters();
+      if (!footers || footers.length === 0) return;
+
+      const locCtx = getConversationLocationsContext();
+      const state = cachedReduxStore && typeof cachedReduxStore.getState === 'function'
+        ? cachedReduxStore.getState()
+        : null;
+      const ts = state && state.trajectorySummaries;
+
+      for (let i = 0; i < footers.length; i++) {
+        const footer = footers[i];
+        const footerInfo = getFooterConversationInfo(footer);
+        const triggerEl = footer.querySelector('[data-testid="model-selector-trigger"]');
+        const existingBadge = footer.querySelector('[data-testid="' + ACTUAL_MODEL_BADGE_TEST_ID + '"]');
+        const conversationId = footerInfo && footerInfo.conversationId;
+
+        if (!triggerEl || !conversationId) {
+          if (existingBadge) existingBadge.remove();
+          continue;
+        }
+
+        const summary =
+          (ts && ts.summaries && ts.summaries[conversationId]) ||
+          (ts && ts.externalSummaries && ts.externalSummaries[conversationId]) ||
+          null;
+        const projectId =
+          summary && summary.trajectoryMetadata ? summary.trajectoryMetadata.projectId : undefined;
+        const device = resolveThreadDevice(conversationId, summary, projectId, locCtx);
+        const isRemoteOrCloud = device.deviceKind === 'remote' || device.deviceKind === 'cloud';
+
+        // Scope badge and Redux model overrides strictly to remote and cloud device chats
+        // so local `This computer` chats stay untouched.
+        if (!isRemoteOrCloud) {
+          if (existingBadge) existingBadge.remove();
+          continue;
+        }
+
+        const observed = extractObservedModelForConvo(conversationId);
+        if (observed) {
+          syncReduxModelSelectionForConvo(conversationId, observed);
+          const matches = doesSelectorMatchObserved(triggerEl, observed);
+          if (!matches) {
+            const shownLabel = (
+              triggerEl.getAttribute('data-model-label') ||
+              triggerEl.textContent ||
+              ''
+            ).trim();
+            upsertActualModelBadge(
+              triggerEl,
+              existingBadge,
+              'mismatch',
+              'Ran: ' + observed.shortLabel,
+              'Last turn actually ran on ' +
+                observed.detailTooltip +
+                '. Selector currently shows: ' +
+                shownLabel
+            );
+          } else if (isRemoteOrCloud) {
+            upsertActualModelBadge(
+              triggerEl,
+              existingBadge,
+              'verified',
+              'Verified',
+              'Verified from remote turn metadata: ' + observed.detailTooltip
+            );
+          } else if (existingBadge) {
+            existingBadge.remove();
+          }
+        } else if (isRemoteOrCloud) {
+          upsertActualModelBadge(
+            triggerEl,
+            existingBadge,
+            'syncing',
+            'Model syncing...',
+            'Waiting for remote turn metadata. The selector shows a local default until turn data arrives.'
+          );
+        } else if (existingBadge) {
+          existingBadge.remove();
+        }
+      }
+    }
+
+    /**
      * Observes `provider.setState` on loaded conversation providers only when the optional
      * context indicator flag is manually turned on, without ever modifying `maxContextTokens`.
      */
@@ -3889,7 +6312,7 @@
       const ctx = trajectoriesCtx || cachedTrajectoriesContext;
       if (!ctx || typeof ctx.getAgentStates !== 'function') return;
       cachedTrajectoriesContext = ctx;
-      if (!isContextUsageIndicatorEnabled()) return;
+      if (!isContextUsageIndicatorEnabled() && !hasFeature('accurateThreadModelSync')) return;
 
       let statesMap = null;
       try {
@@ -3924,13 +6347,22 @@
           const origSetState = provider.setState.bind(provider);
           provider.setState = function (nextState) {
             const res = origSetState(nextState);
-            if (isContextUsageIndicatorEnabled() && trajStateSyncTimer === null) {
+            if ((isContextUsageIndicatorEnabled() || hasFeature('accurateThreadModelSync')) && trajStateSyncTimer === null) {
               const delay = activeCustomContextPopover ? 16 : 250;
               trajStateSyncTimer = setTimeout(() => {
                 trajStateSyncTimer = null;
                 requestAnimationFrame(() => {
-                  syncCustomContextUsageIndicators();
-                  customizeContextUsagePanel();
+                  if (hasFeature('accurateThreadModelSync')) {
+                    try { syncAccurateThreadModels(); } catch {}
+                  }
+                  if (isContextUsageIndicatorEnabled()) {
+                    syncCustomContextUsageIndicators();
+                    customizeContextUsagePanel();
+                  }
+                  const openAtPop = document.getElementById(ACTIVE_THREADS_POPOVER_ID);
+                  if (openAtPop && openAtPop.getAttribute('data-visible') === 'true') {
+                    try { updateActiveThreadsPillUI(); } catch {}
+                  }
                 });
               }, delay);
             }
@@ -5698,6 +8130,19 @@
       if (hasFeature('viewInFileExplorer')) {
         try { injectOpenInExplorerMenuItem(); } catch {}
       }
+      if (hasFeature('recentThreadsInPopover')) {
+        try {
+          ensureCoreContexts();
+          ensureReduxStoreSubscribed();
+          trackVisitedConversation();
+        } catch {}
+      }
+      if (hasFeature('micLiveGuard')) {
+        try { mountMicLivePill(); } catch {}
+      }
+      if (hasFeature('activeThreadsIndicator')) {
+        try { mountActiveThreadsPill(); } catch {}
+      }
       if (hasFeature('usageLimitPill')) {
         try { mountUsageLimitPill(); } catch {}
       }
@@ -5715,6 +8160,9 @@
       }
       if (hasFeature('inlineAutocomplete')) {
         try { enableNativeInlineAutocomplete(); } catch {}
+      }
+      if (hasFeature('accurateThreadModelSync')) {
+        try { syncAccurateThreadModels(); } catch {}
       }
       if (hasFeature('contextUsageIndicator')) {
         try { syncCustomContextUsageIndicators(); } catch {}
@@ -5756,18 +8204,41 @@
         childList: true,
         subtree: true
       });
-      if (document.documentElement && hasFeature('usageLimitPill')) {
+      if (
+        document.documentElement &&
+        (hasFeature('usageLimitPill') || hasFeature('activeThreadsIndicator') || hasFeature('micLiveGuard'))
+      ) {
         const rootAttrObs = new MutationObserver(() => {
-          mountUsageLimitPill();
+          if (hasFeature('micLiveGuard')) {
+            mountMicLivePill();
+          }
+          if (hasFeature('activeThreadsIndicator')) {
+            mountActiveThreadsPill();
+          }
+          if (hasFeature('usageLimitPill')) {
+            mountUsageLimitPill();
+          }
         });
         rootAttrObs.observe(document.documentElement, {
           attributes: true,
           attributeFilter: ['data-agy-nav-collapsed', 'data-agy-logo-menu']
         });
       }
-      if (hasFeature('usageLimitPill') || hasFeature('voiceLiveButton') || hasFeature('contextUsageIndicator')) {
+      if (
+        hasFeature('usageLimitPill') ||
+        hasFeature('activeThreadsIndicator') ||
+        hasFeature('micLiveGuard') ||
+        hasFeature('voiceLiveButton') ||
+        hasFeature('contextUsageIndicator')
+      ) {
         window.addEventListener('resize', () => {
           requestAnimationFrame(() => {
+            if (hasFeature('micLiveGuard')) {
+              mountMicLivePill();
+            }
+            if (hasFeature('activeThreadsIndicator')) {
+              mountActiveThreadsPill();
+            }
             if (hasFeature('usageLimitPill')) {
               mountUsageLimitPill();
             }
@@ -5805,6 +8276,34 @@
         });
       }
       runMainWorldPass();
+      if (hasFeature('micLiveGuard')) {
+        // Lightweight 1s poll so mute toggles on native voice buttons (which only mutate
+        // `aria-pressed`, not childList) reflect immediately on the top-bar guard pill.
+        setInterval(() => {
+          if (document.visibilityState === 'hidden') return;
+          if (
+            !document.querySelector('button[data-testid="' + MIC_LIVE_PILL_TEST_ID + '"]') &&
+            !document.querySelector('[data-testid="voice-dock-mute"], [data-testid="voice-mute-button"], [data-testid="voice-dock-end"], [data-testid="voice-end-button"]')
+          ) {
+            return;
+          }
+          try { mountMicLivePill(); } catch {}
+        }, 1000);
+      }
+      if (hasFeature('activeThreadsIndicator')) {
+        // Fallback sync in case the Redux store attaches shortly after initial mount.
+        setTimeout(() => {
+          try { mountActiveThreadsPill(); } catch {}
+        }, 1200);
+        setInterval(() => {
+          if (document.visibilityState === 'hidden') return;
+          try {
+            ensureCoreContexts();
+            ensureReduxStoreSubscribed();
+            updateActiveThreadsPillUI();
+          } catch {}
+        }, 15000);
+      }
       if (hasFeature('usageLimitPill')) {
         setTimeout(() => fetchQuotaGroups(false), 1200);
         // Check every 15s so countdown minutes tick promptly and live quota refreshes cleanly
@@ -5820,6 +8319,10 @@
   function ensureMainWorldBridgeInjected() {
     const needsMainWorld =
       isFeatureEnabled('usageLimitPill') ||
+      isFeatureEnabled('activeThreadsIndicator') ||
+      isFeatureEnabled('micLiveGuard') ||
+      isFeatureEnabled('recentThreadsInPopover') ||
+      isFeatureEnabled('accurateThreadModelSync') ||
       isFeatureEnabled('voiceLiveButton') ||
       isFeatureEnabled('viewInFileExplorer') ||
       isFeatureEnabled('keepFinishedAtTop') ||
@@ -5906,7 +8409,9 @@
         padding-right: max(138px, calc(100vw - env(titlebar-area-width, 100vw))) !important;
       }
       html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="pane-titlebar-toolbar"]:not([style*="padding-right: 8px"]),
-      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]) {
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-usage-limit-pill"]),
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-active-threads-pill"]),
+      html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-mic-live-pill"]) {
         padding-right: max(8px, calc(var(--right-cluster-width, 146px) - 4px - var(--aux-pane-width, 0px) - var(--card-gap-right, 0px))) !important;
       }
       html[${ATTR_COLLAPSED}="true"]:not([${ATTR_LOGO_MENU}="true"]) [data-side-panel-focus-scope="true"] > div[data-active-tab-id] {
@@ -6177,6 +8682,524 @@
         border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
         font-size: 11px;
         color: var(--muted-foreground, #a1a1aa);
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('activeThreadsIndicator')) {
+      cssParts.push(`
+      [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-active-threads-pill"]) {
+        opacity: 1 !important;
+        pointer-events: auto !important;
+      }
+
+      button[data-testid="header-active-threads-pill"] {
+        -webkit-app-region: no-drag !important;
+        position: relative;
+        background: transparent;
+        border: 1px solid transparent;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      button[data-testid="header-active-threads-pill"]:hover {
+        background-color: var(--secondary, rgba(255, 255, 255, 0.08));
+        color: var(--foreground, #f4f4f5);
+      }
+      button[data-testid="header-active-threads-pill"][data-active-state="running"] {
+        background-color: rgba(34, 197, 94, 0.10);
+        border-color: rgba(34, 197, 94, 0.28);
+        color: var(--foreground, #f4f4f5);
+      }
+      button[data-testid="header-active-threads-pill"][data-active-state="running"]:hover {
+        background-color: rgba(34, 197, 94, 0.16);
+        border-color: rgba(34, 197, 94, 0.42);
+      }
+      button[data-testid="header-active-threads-pill"][data-active-state="waiting"] {
+        background-color: rgba(245, 158, 11, 0.12);
+        border-color: rgba(245, 158, 11, 0.34);
+        color: var(--foreground, #f4f4f5);
+      }
+      button[data-testid="header-active-threads-pill"][data-active-state="waiting"]:hover {
+        background-color: rgba(245, 158, 11, 0.18);
+        border-color: rgba(245, 158, 11, 0.48);
+      }
+
+      @keyframes agy-active-dot-pulse-green {
+        0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.50); }
+        50% { box-shadow: 0 0 0 4px rgba(34, 197, 94, 0); }
+      }
+      @keyframes agy-active-dot-pulse-amber {
+        0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55); }
+        50% { box-shadow: 0 0 0 4px rgba(245, 158, 11, 0); }
+      }
+
+      button[data-testid="header-active-threads-pill"] .agy-at-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 9999px;
+        flex-shrink: 0;
+        background-color: var(--muted-foreground, #71717a);
+        opacity: 0.72;
+      }
+      button[data-testid="header-active-threads-pill"][data-active-state="running"] .agy-at-dot {
+        background-color: #22c55e;
+        opacity: 1;
+        animation: agy-active-dot-pulse-green 2s ease-in-out infinite;
+      }
+      button[data-testid="header-active-threads-pill"][data-active-state="waiting"] .agy-at-dot {
+        background-color: #f59e0b;
+        opacity: 1;
+        animation: agy-active-dot-pulse-amber 1.8s ease-in-out infinite;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        button[data-testid="header-active-threads-pill"] .agy-at-dot {
+          animation: none !important;
+        }
+      }
+
+      /* Floating Active Threads switcher popover */
+      #agy-active-threads-popover {
+        position: fixed;
+        z-index: 99998;
+        -webkit-app-region: no-drag !important;
+        width: 340px;
+        max-width: calc(100vw - 16px);
+        opacity: 0;
+        pointer-events: none;
+        transform: translateY(-4px);
+        transition: opacity 130ms ease, transform 130ms ease;
+        background-color: var(--popover, #18181b);
+        color: var(--popover-foreground, #f4f4f5);
+        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+        border-radius: 8px;
+        padding: 8px;
+        font-size: 12px;
+        line-height: 16px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+        user-select: none;
+      }
+      #agy-active-threads-popover[data-visible="true"] {
+        opacity: 1;
+        pointer-events: auto;
+        transform: translateY(0);
+      }
+      #agy-active-threads-popover .agy-at-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 2px 4px 6px 4px;
+        border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+        margin-bottom: 6px;
+        -webkit-app-region: no-drag !important;
+      }
+      #agy-active-threads-popover .agy-at-title {
+        font-weight: 600;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      #agy-active-threads-popover .agy-at-meta {
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      #agy-active-threads-popover .agy-at-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        max-height: 260px;
+        overflow-y: auto;
+      }
+      #agy-active-threads-popover .agy-at-row {
+        -webkit-app-region: no-drag !important;
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        text-align: left;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background-color: rgba(255, 255, 255, 0.02);
+        color: inherit;
+        cursor: pointer;
+        transition: background-color 110ms ease, border-color 110ms ease;
+      }
+      #agy-active-threads-popover .agy-at-row:hover {
+        background-color: var(--secondary, rgba(255, 255, 255, 0.08));
+        border-color: var(--border, rgba(255, 255, 255, 0.12));
+      }
+      #agy-active-threads-popover .agy-at-row[data-current="true"] {
+        border-color: rgba(255, 255, 255, 0.14);
+      }
+      #agy-active-threads-popover .agy-at-row-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+      }
+      #agy-active-threads-popover .agy-at-row-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+      }
+      #agy-active-threads-popover .agy-at-row-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 9999px;
+        flex-shrink: 0;
+        background-color: #22c55e;
+      }
+      #agy-active-threads-popover .agy-at-row-dot[data-kind="waiting"] {
+        background-color: #f59e0b;
+      }
+      #agy-active-threads-popover .agy-at-row-dot[data-kind="canceling"] {
+        background-color: #fb923c;
+      }
+      #agy-active-threads-popover .agy-at-row-name {
+        font-weight: 500;
+        color: var(--foreground, #f4f4f5);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #agy-active-threads-popover .agy-at-badge {
+        font-size: 10.5px;
+        font-weight: 600;
+        line-height: 1;
+        padding: 2px 6px;
+        border-radius: 9999px;
+        flex-shrink: 0;
+        color: #4ade80;
+        background-color: rgba(34, 197, 94, 0.14);
+      }
+      #agy-active-threads-popover .agy-at-badge[data-kind="waiting"] {
+        color: #fbbf24;
+        background-color: rgba(245, 158, 11, 0.16);
+      }
+      #agy-active-threads-popover .agy-at-badge[data-kind="canceling"] {
+        color: #fdba74;
+        background-color: rgba(251, 146, 60, 0.16);
+      }
+      #agy-active-threads-popover .agy-at-row-sub {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        margin-top: 2px;
+        padding-left: 12px;
+        font-size: 11px;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      #agy-active-threads-popover .agy-at-row-sub-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      #agy-active-threads-popover .agy-at-device-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        flex-shrink: 0;
+        max-width: 150px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        font-size: 10.5px;
+        line-height: 14px;
+        font-weight: 500;
+        color: var(--muted-foreground, #a1a1aa);
+        background-color: rgba(255, 255, 255, 0.05);
+        border: 1px solid transparent;
+      }
+      #agy-active-threads-popover .agy-at-device-chip[data-device="remote"] {
+        color: #38bdf8;
+        background-color: rgba(56, 189, 248, 0.14);
+        border-color: rgba(56, 189, 248, 0.28);
+      }
+      #agy-active-threads-popover .agy-at-device-chip[data-device="cloud"] {
+        color: #c4b5fd;
+        background-color: rgba(139, 92, 246, 0.14);
+        border-color: rgba(139, 92, 246, 0.28);
+      }
+      #agy-active-threads-popover .agy-at-device-chip .truncate {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      [data-testid="agy-actual-model-badge"] {
+        display: inline-flex;
+        align-items: center;
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 9999px;
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 1;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 210px;
+        min-width: 0;
+        flex-shrink: 1;
+        margin-left: 4px;
+        border: 1px solid transparent;
+        user-select: none;
+        vertical-align: middle;
+      }
+      [data-testid="agy-actual-model-badge"][data-state="verified"] {
+        color: #34d399;
+        background-color: rgba(16, 185, 129, 0.14);
+        border-color: rgba(16, 185, 129, 0.30);
+      }
+      [data-testid="agy-actual-model-badge"][data-state="mismatch"] {
+        color: #fbbf24;
+        background-color: rgba(245, 158, 11, 0.16);
+        border-color: rgba(245, 158, 11, 0.36);
+      }
+      [data-testid="agy-actual-model-badge"][data-state="syncing"] {
+        color: #94a3b8;
+        background-color: rgba(148, 163, 184, 0.14);
+        border-color: rgba(148, 163, 184, 0.28);
+      }
+      #agy-active-threads-popover .agy-at-empty {
+        padding: 8px 6px;
+        color: var(--muted-foreground, #a1a1aa);
+        text-align: center;
+      }
+      #agy-active-threads-popover .agy-at-divider {
+        height: 1px;
+        background-color: var(--border, rgba(255, 255, 255, 0.08));
+        margin: 8px 2px 6px 2px;
+      }
+      #agy-active-threads-popover .agy-at-section-hdr {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 4px 5px 4px;
+        font-size: 10.5px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      #agy-active-threads-popover .agy-at-section-hint {
+        font-weight: 500;
+        text-transform: none;
+        letter-spacing: 0;
+        opacity: 0.78;
+      }
+      #agy-active-threads-popover .agy-at-row-dot[data-kind="unread"] {
+        background-color: #3b82f6;
+      }
+      #agy-active-threads-popover .agy-at-row-dot[data-kind="recent"] {
+        background-color: var(--muted-foreground, #71717a);
+        opacity: 0.65;
+      }
+      #agy-active-threads-popover .agy-at-badge[data-kind="unread"] {
+        color: #60a5fa;
+        background-color: rgba(59, 130, 246, 0.16);
+      }
+      #agy-active-threads-popover .agy-at-age {
+        font-size: 10.5px;
+        font-variant-numeric: tabular-nums;
+        color: var(--muted-foreground, #a1a1aa);
+        flex-shrink: 0;
+      }
+      `);
+    }
+
+    if (isFeatureEnabled('micLiveGuard')) {
+      cssParts.push(`
+      [data-testid="pane-titlebar-toolbar"]:has([data-testid="header-mic-live-pill"]) {
+        opacity: 1 !important;
+        pointer-events: auto !important;
+      }
+
+      button[data-testid="header-mic-live-pill"] {
+        -webkit-app-region: no-drag !important;
+        position: relative;
+        border: 1px solid transparent;
+      }
+      button[data-testid="header-mic-live-pill"][data-mic-state="live"] {
+        background-color: rgba(239, 68, 68, 0.14);
+        border-color: rgba(239, 68, 68, 0.42);
+        color: #fecaca;
+      }
+      button[data-testid="header-mic-live-pill"][data-mic-state="live"]:hover {
+        background-color: rgba(239, 68, 68, 0.22);
+        border-color: rgba(239, 68, 68, 0.58);
+      }
+      button[data-testid="header-mic-live-pill"][data-mic-state="muted"] {
+        background-color: rgba(161, 161, 170, 0.10);
+        border-color: rgba(161, 161, 170, 0.28);
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      button[data-testid="header-mic-live-pill"][data-mic-state="muted"]:hover {
+        background-color: rgba(161, 161, 170, 0.18);
+        color: var(--foreground, #f4f4f5);
+      }
+
+      @keyframes agy-mic-dot-pulse-red {
+        0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.65); }
+        50% { box-shadow: 0 0 0 4px rgba(239, 68, 68, 0); }
+      }
+      button[data-testid="header-mic-live-pill"] .agy-mic-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 9999px;
+        flex-shrink: 0;
+        background-color: #ef4444;
+        animation: agy-mic-dot-pulse-red 1.5s ease-in-out infinite;
+      }
+      button[data-testid="header-mic-live-pill"][data-mic-state="muted"] .agy-mic-dot {
+        background-color: var(--muted-foreground, #71717a);
+        animation: none;
+        opacity: 0.72;
+      }
+      button[data-testid="header-mic-live-pill"] .agy-mic-stop {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 18px;
+        height: 18px;
+        margin-left: 1px;
+        border-radius: 9999px;
+        font-size: 13px;
+        line-height: 1;
+        opacity: 0.78;
+        transition: background-color 100ms ease, opacity 100ms ease;
+      }
+      button[data-testid="header-mic-live-pill"] .agy-mic-stop:hover {
+        background-color: rgba(239, 68, 68, 0.30);
+        opacity: 1;
+        color: #ffffff;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        button[data-testid="header-mic-live-pill"] .agy-mic-dot {
+          animation: none !important;
+        }
+      }
+
+      #agy-mic-live-popover {
+        position: fixed;
+        z-index: 99998;
+        -webkit-app-region: no-drag !important;
+        width: 300px;
+        max-width: calc(100vw - 16px);
+        opacity: 0;
+        pointer-events: none;
+        transform: translateY(-4px);
+        transition: opacity 130ms ease, transform 130ms ease;
+        background-color: var(--popover, #18181b);
+        color: var(--popover-foreground, #f4f4f5);
+        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+        border-radius: 8px;
+        padding: 8px;
+        font-size: 12px;
+        line-height: 16px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+        user-select: none;
+      }
+      #agy-mic-live-popover[data-visible="true"] {
+        opacity: 1;
+        pointer-events: auto;
+        transform: translateY(0);
+      }
+      #agy-mic-live-popover .agy-mic-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 2px 4px 6px 4px;
+        border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+        margin-bottom: 6px;
+      }
+      #agy-mic-live-popover .agy-mic-title {
+        font-weight: 600;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      #agy-mic-live-popover .agy-mic-state-badge {
+        font-size: 10px;
+        font-weight: 700;
+        line-height: 1;
+        padding: 2px 6px;
+        border-radius: 9999px;
+        letter-spacing: 0.04em;
+      }
+      #agy-mic-live-popover .agy-mic-state-badge[data-kind="live"] {
+        color: #fecaca;
+        background-color: rgba(239, 68, 68, 0.22);
+      }
+      #agy-mic-live-popover .agy-mic-state-badge[data-kind="muted"] {
+        color: var(--muted-foreground, #a1a1aa);
+        background-color: rgba(161, 161, 170, 0.16);
+      }
+      #agy-mic-live-popover .agy-mic-owner-row {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        text-align: left;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background-color: rgba(255, 255, 255, 0.02);
+        color: inherit;
+        cursor: pointer;
+        margin-bottom: 6px;
+        transition: background-color 110ms ease, border-color 110ms ease;
+      }
+      #agy-mic-live-popover .agy-mic-owner-row:hover {
+        background-color: var(--secondary, rgba(255, 255, 255, 0.08));
+        border-color: var(--border, rgba(255, 255, 255, 0.12));
+      }
+      #agy-mic-live-popover .agy-mic-owner-title {
+        font-weight: 500;
+        color: var(--foreground, #f4f4f5);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #agy-mic-live-popover .agy-mic-owner-sub {
+        margin-top: 2px;
+        font-size: 11px;
+        color: var(--muted-foreground, #a1a1aa);
+      }
+      #agy-mic-live-popover .agy-mic-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      #agy-mic-live-popover .agy-mic-btn {
+        flex: 1;
+        height: 28px;
+        border-radius: 6px;
+        border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+        background-color: var(--secondary, rgba(255, 255, 255, 0.06));
+        color: var(--foreground, #f4f4f5);
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background-color 110ms ease, border-color 110ms ease;
+      }
+      #agy-mic-live-popover .agy-mic-btn:hover {
+        background-color: rgba(255, 255, 255, 0.12);
+      }
+      #agy-mic-live-popover .agy-mic-btn-stop {
+        border-color: rgba(239, 68, 68, 0.36);
+        background-color: rgba(239, 68, 68, 0.14);
+        color: #fecaca;
+      }
+      #agy-mic-live-popover .agy-mic-btn-stop:hover {
+        background-color: rgba(239, 68, 68, 0.24);
       }
       `);
     }
